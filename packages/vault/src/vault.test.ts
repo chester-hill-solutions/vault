@@ -1,0 +1,291 @@
+import { describe, expect, it, spyOn } from "bun:test";
+import { trace } from "@opentelemetry/api";
+
+import { VaultKeyError, keyFingerprint } from "./encryption.js";
+import { Vault, createInMemoryVaultStore } from "./vault.js";
+
+const MASTER_KEY_A = "a".repeat(64);
+const MASTER_KEY_B = "b".repeat(64);
+const MASTER_KEY_C = "c".repeat(64);
+
+/** Reproduces the pre-v2 ciphertext format: raw base64 of iv || ciphertext || tag. */
+async function encryptLegacy(plaintext: string, key: CryptoKey): Promise<string> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const sealed = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv },
+    key,
+    new TextEncoder().encode(plaintext),
+  );
+  const combined = new Uint8Array(iv.length + sealed.byteLength);
+  combined.set(iv);
+  combined.set(new Uint8Array(sealed), iv.length);
+  let binary = "";
+  for (const byte of combined) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+describe("Vault secret lifecycle", () => {
+  it("stores and retrieves a secret", async () => {
+    const vault = new Vault(createInMemoryVaultStore(), MASTER_KEY_A);
+
+    await vault.setSecret("ws-1", "resend-api-key", "re_abc123");
+
+    expect(await vault.getSecret("ws-1", "resend-api-key")).toBe("re_abc123");
+  });
+
+  it("returns null for a missing key", async () => {
+    const vault = new Vault(createInMemoryVaultStore(), MASTER_KEY_A);
+
+    expect(await vault.getSecret("ws-1", "nonexistent")).toBeNull();
+  });
+
+  it("deletes a secret", async () => {
+    const vault = new Vault(createInMemoryVaultStore(), MASTER_KEY_A);
+    await vault.setSecret("ws-1", "key", "value");
+
+    await vault.deleteSecret("ws-1", "key");
+
+    expect(await vault.getSecret("ws-1", "key")).toBeNull();
+  });
+
+  it("lists the keys held for a workspace", async () => {
+    const vault = new Vault(createInMemoryVaultStore(), MASTER_KEY_A);
+    await vault.setSecret("ws-1", "key-a", "val1");
+    await vault.setSecret("ws-1", "key-b", "val2");
+
+    expect((await vault.listSecrets("ws-1")).sort()).toEqual(["key-a", "key-b"]);
+  });
+
+  it("overwrites a secret stored under the same key", async () => {
+    const vault = new Vault(createInMemoryVaultStore(), MASTER_KEY_A);
+    await vault.setSecret("ws-1", "key", "first");
+
+    await vault.setSecret("ws-1", "key", "second");
+
+    expect(await vault.getSecret("ws-1", "key")).toBe("second");
+  });
+});
+
+describe("Vault secret metadata", () => {
+  it("describes each secret without its value", async () => {
+    const vault = new Vault(createInMemoryVaultStore(), MASTER_KEY_A);
+    await vault.setSecret("ws-1", "resend-api-key", "re_abc123");
+
+    const [metadata] = await vault.listSecretMetadata("ws-1");
+
+    expect(metadata).toMatchObject({
+      key: "resend-api-key",
+      keyRef: await keyFingerprint(MASTER_KEY_A),
+      lastUsedAt: null,
+      expiresAt: null,
+    });
+    expect(metadata.createdAt).toBeTruthy();
+    expect(metadata.updatedAt).toBeTruthy();
+    expect(JSON.stringify(metadata)).not.toContain("re_abc123");
+  });
+
+  it("leaves the created time alone when a secret is overwritten", async () => {
+    const vault = new Vault(createInMemoryVaultStore(), MASTER_KEY_A);
+    await vault.setSecret("ws-1", "key", "first");
+    const before = (await vault.listSecretMetadata("ws-1"))[0];
+
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await vault.setSecret("ws-1", "key", "second");
+    const after = (await vault.listSecretMetadata("ws-1"))[0];
+
+    expect(after.createdAt).toBe(before.createdAt);
+    expect(after.updatedAt).not.toBe(before.updatedAt);
+  });
+
+  it("describes only the workspace asked for", async () => {
+    const vault = new Vault(createInMemoryVaultStore(), MASTER_KEY_A);
+    await vault.setSecret("ws-1", "key-a", "val1");
+    await vault.setSecret("ws-2", "key-b", "val2");
+
+    const metadata = await vault.listSecretMetadata("ws-1");
+
+    expect(metadata.map(m => m.key)).toEqual(["key-a"]);
+  });
+});
+
+describe("in-memory store telemetry", () => {
+  it("preserves results and store errors when tracing is unavailable", async () => {
+    const store = createInMemoryVaultStore();
+    const tracer = spyOn(trace, "getTracer").mockImplementation(() => {
+      throw new Error("provider unavailable");
+    });
+    try {
+      await store.set("ws-telemetry", "api", "v2:abcd1234:AAAA");
+      expect(await store.get("ws-telemetry", "api")).toBe("v2:abcd1234:AAAA");
+
+      await store.set("ws-telemetry", "malformed", "not-v2-ciphertext");
+      await expect(store.listMetadata("ws-telemetry")).rejects.toThrow(
+        /pre-v2 ciphertext format/,
+      );
+    } finally {
+      tracer.mockRestore();
+    }
+  });
+});
+
+describe("Vault workspace isolation", () => {
+  it("keeps one workspace's secret out of another's namespace", async () => {
+    const vault = new Vault(createInMemoryVaultStore(), MASTER_KEY_A);
+    await vault.setSecret("ws-1", "secret", "value1");
+    await vault.setSecret("ws-2", "secret", "value2");
+
+    expect(await vault.getSecret("ws-1", "secret")).toBe("value1");
+    expect(await vault.getSecret("ws-2", "secret")).toBe("value2");
+  });
+
+  it("stores the same secret under different ciphertexts for different workspaces", async () => {
+    const store = createInMemoryVaultStore();
+    const vault = new Vault(store, MASTER_KEY_A);
+
+    await vault.setSecret("ws-1", "secret", "same-value");
+    await vault.setSecret("ws-2", "secret", "same-value");
+
+    expect(await store.get("ws-1", "secret")).not.toBe(await store.get("ws-2", "secret"));
+  });
+});
+
+describe("Vault master key enforcement", () => {
+  it("refuses to read a secret written under a different master key", async () => {
+    const store = createInMemoryVaultStore();
+    const writer = new Vault(store, MASTER_KEY_A);
+    const reader = new Vault(store, MASTER_KEY_B);
+    await writer.setSecret("ws-1", "api-key", "re_abc123");
+
+    await expect(reader.getSecret("ws-1", "api-key")).rejects.toThrow(VaultKeyError);
+  });
+
+  it("rejects a malformed master key when the vault is created", () => {
+    expect(() => new Vault(createInMemoryVaultStore(), "not-a-master-key")).toThrow(VaultKeyError);
+  });
+
+  it("never writes the plaintext into the store", async () => {
+    const store = createInMemoryVaultStore();
+    const vault = new Vault(store, MASTER_KEY_A);
+
+    await vault.setSecret("ws-1", "api-key", "re_abc123");
+
+    expect(await store.get("ws-1", "api-key")).not.toContain("re_abc123");
+  });
+
+  it("refuses a secret written in the pre-v2 format and says to re-enter it", async () => {
+    const store = createInMemoryVaultStore();
+    const vault = new Vault(store, MASTER_KEY_A);
+    const legacyKey = await deriveLegacyKey("ws-1");
+    await store.set("ws-1", "old-key", await encryptLegacy("re_abc123", legacyKey));
+
+    await expect(vault.getSecret("ws-1", "old-key")).rejects.toThrow(/re-enter/i);
+  });
+});
+
+describe("Vault keyring and rotation", () => {
+  it("reads a secret written under an older key after the active key rotates", async () => {
+    const store = createInMemoryVaultStore();
+    const before = new Vault(store, { activeKeyId: "old", keys: { old: MASTER_KEY_A } });
+    await before.setSecret("ws-1", "api-key", "re_abc123");
+
+    const after = new Vault(store, { activeKeyId: "new", keys: { new: MASTER_KEY_B, old: MASTER_KEY_A } });
+
+    expect(await after.getSecret("ws-1", "api-key")).toBe("re_abc123");
+  });
+
+  it("writes new secrets under the active key", async () => {
+    const store = createInMemoryVaultStore();
+    const vault = new Vault(store, { activeKeyId: "new", keys: { new: MASTER_KEY_B, old: MASTER_KEY_A } });
+
+    await vault.setSecret("ws-1", "api-key", "re_abc123");
+
+    expect(await store.get("ws-1", "api-key")).toStartWith(`v2:${await keyFingerprint(MASTER_KEY_B)}:`);
+  });
+
+  it("reads a secret written under a single master key after the vault switches to a keyring", async () => {
+    const store = createInMemoryVaultStore();
+    const before = new Vault(store, MASTER_KEY_A);
+    await before.setSecret("ws-1", "api-key", "re_abc123");
+
+    const after = new Vault(store, { activeKeyId: "whatever", keys: { whatever: MASTER_KEY_B, older: MASTER_KEY_A } });
+
+    expect(await after.getSecret("ws-1", "api-key")).toBe("re_abc123");
+  });
+
+  it("re-encrypts a secret under the active key", async () => {
+    const store = createInMemoryVaultStore();
+    const before = new Vault(store, { activeKeyId: "old", keys: { old: MASTER_KEY_A } });
+    await before.setSecret("ws-1", "api-key", "re_abc123");
+
+    const after = new Vault(store, { activeKeyId: "new", keys: { new: MASTER_KEY_B, old: MASTER_KEY_A } });
+    const migrated = await after.reencryptSecret("ws-1", "api-key");
+
+    expect(migrated).toBe(true);
+    expect(await store.get("ws-1", "api-key")).toStartWith(`v2:${await keyFingerprint(MASTER_KEY_B)}:`);
+    expect(await after.getSecret("ws-1", "api-key")).toBe("re_abc123");
+  });
+
+  it("leaves a secret alone when it is already under the active key", async () => {
+    const store = createInMemoryVaultStore();
+    const vault = new Vault(store, { activeKeyId: "old", keys: { old: MASTER_KEY_A } });
+    await vault.setSecret("ws-1", "api-key", "re_abc123");
+
+    expect(await vault.reencryptSecret("ws-1", "api-key")).toBe(false);
+  });
+
+  it("re-encrypts every secret in a workspace", async () => {
+    const store = createInMemoryVaultStore();
+    const before = new Vault(store, { activeKeyId: "old", keys: { old: MASTER_KEY_A } });
+    await before.setSecret("ws-1", "key-a", "val1");
+    await before.setSecret("ws-1", "key-b", "val2");
+
+    const after = new Vault(store, { activeKeyId: "new", keys: { new: MASTER_KEY_B, old: MASTER_KEY_A } });
+    const migrated = await after.reencryptWorkspace("ws-1");
+
+    expect(migrated).toBe(2);
+    expect(await store.get("ws-1", "key-a")).toStartWith(`v2:${await keyFingerprint(MASTER_KEY_B)}:`);
+    expect(await store.get("ws-1", "key-b")).toStartWith(`v2:${await keyFingerprint(MASTER_KEY_B)}:`);
+  });
+
+  it("reports when the active key is missing from the keyring", () => {
+    expect(
+      () => new Vault(createInMemoryVaultStore(), { activeKeyId: "missing", keys: { old: MASTER_KEY_A } }),
+    ).toThrow(VaultKeyError);
+  });
+
+  it("reports when a secret's key is missing from the keyring", async () => {
+    const store = createInMemoryVaultStore();
+    const before = new Vault(store, { activeKeyId: "old", keys: { old: MASTER_KEY_A } });
+    await before.setSecret("ws-1", "api-key", "re_abc123");
+
+    const after = new Vault(store, { activeKeyId: "new", keys: { new: MASTER_KEY_B } });
+
+    await expect(after.getSecret("ws-1", "api-key")).rejects.toThrow(/not in the keyring/);
+  });
+});
+
+/** The pre-v2 derivation, so the hard cut can be exercised against real data. */
+async function deriveLegacyKey(workspaceId: string): Promise<CryptoKey> {
+  const encoder = new TextEncoder();
+  const hkdfKey = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(workspaceId),
+    { name: "HKDF" },
+    false,
+    ["deriveBits"],
+  );
+  const derivedBits = await crypto.subtle.deriveBits(
+    {
+      name: "HKDF",
+      salt: encoder.encode("workspace-vault-key"),
+      info: encoder.encode("chester-hill-solutions/vault"),
+      hash: "SHA-256",
+    },
+    hkdfKey,
+    256,
+  );
+  return crypto.subtle.importKey("raw", new Uint8Array(derivedBits), { name: "AES-GCM" }, false, [
+    "encrypt",
+    "decrypt",
+  ]);
+}

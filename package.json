@@ -1,0 +1,13 @@
+{
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "bun run --cwd packages/vault build && bun run --cwd packages/credential-catalog build",
+    "typecheck": "bun run --cwd packages/vault typecheck && bun run --cwd packages/credential-catalog typecheck",
+    "test": "bun run --cwd packages/vault test && bun run --cwd packages/credential-catalog test",
+    "verify": "bash verify.sh"
+  },
+  "name": "chs-vault-source"
+}

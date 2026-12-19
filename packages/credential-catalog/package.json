@@ -1,0 +1,32 @@
+{
+  "name": "@chester-hill-solutions/credential-catalog",
+  "version": "0.4.0",
+  "description": "Provider credential descriptors and fixed-host, read-only credential verification",
+  "type": "module",
+  "license": "MIT",
+  "files": [
+    "dist"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.types-test.json",
+    "test": "bun run build && bun test src/"
+  },
+  "dependencies": {
+    "@opentelemetry/api": "1.9.0"
+  },
+  "devDependencies": {
+    "bun-types": "1.4.3",
+    "typescript": "5.9.3"
+  },
+  "private": true
+}
