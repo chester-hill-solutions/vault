@@ -4,6 +4,16 @@
 - [Credential catalog](packages/credential-catalog/src) — provider descriptors, validation, OAuth2 token exchange and verification fixtures.
 - [Credential broker](packages/credential-broker/src) — host-neutral provider credential broker, host-registered references, pilot inspect operation and the synthetic-host integration tests. See its [README](packages/credential-broker/README.md).
 
+## Transactional approvals
+
+Vault 0.11.0 adds `createKeyValueDelegationStore` to the root and `/core`.
+Use one verified workspace/agent scope per adapter and an atomic transaction
+backend. Provide `recheckCurrent` to read connection and policy revisions
+inside approval and admission. Both that snapshot and the caller identity
+must match; the earliest expiry wins. Keep scopes bounded: each operation
+loads the scope's records. The host owns retention and must preserve unresolved
+attempts and the full deduplication window. See the [SQLite tests](packages/vault/src/delegation-key-value-store.test.ts).
+
 ## Baseline manifest (R1)
 
 The repository holds three distinct layers. They are not the same bytes and must not share versions.
@@ -11,8 +21,8 @@ The repository holds three distinct layers. They are not the same bytes and must
 | Layer | Packages | Identity / provenance | State |
 |---|---|---|---|
 | Original pinned archives | vault 0.9.0, credential-catalog 0.4.0 | Aboiteau `75d2f81` vendor archives at the original source revision | Historical parity baseline only; [the PostgreSQL test fixture](packages/vault/test/database.ts) substitutes public PGlite and Drizzle for production builds. |
-| Working source tree | vault, credential-catalog | Reader-first release after `b76be47` | Diverges intentionally: v3 bound ciphertext, CAS rotation, intake/redaction/OAuth fixes, delegation records, durable admission hooks and safe agent operations. |
-| New broker package | credential-broker 0.1.1 | No upstream archive; local workspace package built from this tree | Depends on the working vault and credential-catalog packages. |
+| Working source tree | vault, credential-catalog | [CHS #346](https://github.com/chester-hill-solutions/chester-hill-solutions/pull/346) with reader-first compatibility | Diverges intentionally: v3 bound ciphertext, CAS rotation, intake/redaction/OAuth fixes, delegation records, durable admission hooks and safe agent operations. |
+| New broker package | credential-broker 0.1.2 | Local workspace package for hosted and standalone consumers | Depends on the working vault and credential-catalog packages. |
 
 Historical archive identities:
 
@@ -36,8 +46,8 @@ Use `bun run verify` for the pinned Aboiteau build comparison.
 | Reader | Writes | Reads v2 (legacy, unbound) | Reads v3 (AES-GCM bound to workspace + key) |
 |---|---|---|---|
 | Pinned archives (vault 0.9.0) | v2 | yes | **no** — fails format check |
-| Vault 0.10.1 default | v3 | yes; `reencryptSecret` upgrades v2 to v3 | yes |
-| Vault 0.10.1 reader-first | v2 for new/v2 rows; v3 stays bound | yes; key rotation preserves format | yes |
+| Vault 0.11.0 default | v3 | yes; `reencryptSecret` upgrades v2 to v3 | yes |
+| Vault 0.11.0 reader-first | v2 for new/v2 rows; v3 stays bound | yes; key rotation preserves format | yes |
 
 Use `new Vault(store, keyring, "reader-first")` only for a staged rollout.
 Conditional creation and replacement are required (memory or serialized KV;

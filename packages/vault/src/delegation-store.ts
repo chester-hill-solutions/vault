@@ -7,6 +7,8 @@
  * per transaction and can snapshot/reopen to exercise restart visibility.
  */
 
+import { createTelemetry } from "@chester-hill-solutions/telemetry";
+
 import {
   admitDelegationLease,
   approveDelegation,
@@ -28,6 +30,8 @@ import {
   type DelegationResult,
 } from "./delegation.js";
 
+const telemetry = createTelemetry("@chester-hill-solutions/vault");
+
 export interface DelegationStoreView {
   getRequest(id: string): DelegationRequest | undefined;
   getLease(id: string): DelegationLease | undefined;
@@ -38,10 +42,24 @@ export interface DelegationStoreView {
   listAttempts(requestId?: string): readonly DelegationAttempt[];
 }
 
+/**
+ * Host-supplied current authority, revision and expiry check. A port that can
+ * read the host's current state inside its transaction exposes this on the
+ * transaction view so approval and admission use the fresh value.
+ */
+export type DelegationCurrentCheck = (
+  binding: DelegationBinding,
+) => DelegationCurrent | null | Promise<DelegationCurrent | null>;
+
 export interface DelegationStoreTransaction extends DelegationStoreView {
   putRequest(request: DelegationRequest): void;
   putLease(lease: DelegationLease): void;
   putAttempt(attempt: DelegationAttempt): void;
+  /**
+   * Optional in-transaction current-state reader. When present, approval and
+   * admission require both this result and the caller's snapshot to match.
+   */
+  recheckCurrent?: DelegationCurrentCheck;
 }
 
 export interface DelegationStorePort {
@@ -106,6 +124,34 @@ export interface DelegationLedger {
   history(now: number): Promise<DelegationStatus[]>;
 }
 
+async function checkedCurrent(
+  txn: DelegationStoreTransaction,
+  binding: DelegationBinding,
+  { current, now }: DecideDelegationInput | AdmitDelegationInput,
+): Promise<DelegationResult<DelegationCurrent>> {
+  const mismatch = checkDelegationCurrent(binding, current, now);
+  if (mismatch !== null) return { ok: false, reason: mismatch };
+  if (!txn.recheckCurrent) return { ok: true, value: current };
+  const fresh = await txn.recheckCurrent(binding);
+  if (!fresh) return { ok: false, reason: "stale" };
+  const refusal = checkDelegationCurrent(binding, fresh, now);
+  if (refusal !== null) return { ok: false, reason: refusal };
+
+  // Neither source of authority may extend the other's lifetime.
+  return {
+    ok: true,
+    value: {
+      ...current,
+      identity: {
+        ...current.identity,
+        authorityExpiresAt: Math.min(current.identity.authorityExpiresAt, fresh.identity.authorityExpiresAt),
+      },
+      credentialExpiresAt: current.credentialExpiresAt == null ? fresh.credentialExpiresAt ?? null
+        : Math.min(current.credentialExpiresAt, fresh.credentialExpiresAt ?? current.credentialExpiresAt),
+    },
+  };
+}
+
 function effectiveRequest(request: DelegationRequest, now: number): DelegationRequest {
   if (request.state === "pending" && now >= request.expiresAt) {
     return Object.freeze({ ...request, state: "expired" as const, closedAt: request.expiresAt });
@@ -138,52 +184,56 @@ function statusFrom(view: DelegationStoreView, requestId: string, now: number): 
 
 export function createDelegationLedger(port: DelegationStorePort): DelegationLedger {
   return {
-    async issue(input) {
-      return port.transaction((txn) => {
+    issue(input) {
+      return telemetry.withSpan("vault.delegation.issue", async () => port.transaction((txn) => {
         if (txn.getRequest(input.id)) return { ok: false, reason: "duplicate_request" } as const;
         const request = createDelegationRequest(input);
         txn.putRequest(request);
         return { ok: true, value: request } as const;
-      });
+      }));
     },
 
-    async decide(input) {
-      if (input.decision !== "approve" && input.decision !== "deny") {
-        throw new TypeError("Invalid delegation decision.");
-      }
-      if (input.decision === "approve" && typeof input.leaseId !== "string") {
-        throw new TypeError("Approving requires a lease id.");
-      }
-      return port.transaction((txn) => {
-        const stored = txn.getRequest(input.requestId);
-        if (!stored) return { ok: false, reason: "not_found" } as const;
-        if (stored.state === "pending" && input.now >= stored.expiresAt) {
-          txn.putRequest(expireDelegationRequest(stored, input.now));
-          return { ok: false, reason: "expired" } as const;
+    decide(input) {
+      return telemetry.withSpan("vault.delegation.decide", async () => {
+        if (input.decision !== "approve" && input.decision !== "deny") {
+          throw new TypeError("Invalid delegation decision.");
         }
-        if (input.decision === "deny") {
-          const denied = denyDelegation({ request: stored, approverId: input.approverId, now: input.now });
-          if (!denied.ok) return denied;
-          txn.putRequest(denied.value.request);
-          return { ok: true, value: { request: denied.value.request } } as const;
+        if (input.decision === "approve" && typeof input.leaseId !== "string") {
+          throw new TypeError("Approving requires a lease id.");
         }
-        const approved = approveDelegation({
-          request: stored,
-          approverId: input.approverId,
-          leaseId: input.leaseId!,
-          now: input.now,
-          current: input.current,
-          ...(input.leaseTtlMs === undefined ? {} : { leaseTtlMs: input.leaseTtlMs }),
+        return port.transaction(async (txn) => {
+          const stored = txn.getRequest(input.requestId);
+          if (!stored) return { ok: false, reason: "not_found" } as const;
+          if (stored.state === "pending" && input.now >= stored.expiresAt) {
+            txn.putRequest(expireDelegationRequest(stored, input.now));
+            return { ok: false, reason: "expired" } as const;
+          }
+          if (input.decision === "deny") {
+            const denied = denyDelegation({ request: stored, approverId: input.approverId, now: input.now });
+            if (!denied.ok) return denied;
+            txn.putRequest(denied.value.request);
+            return { ok: true, value: { request: denied.value.request } } as const;
+          }
+          const checked = await checkedCurrent(txn, stored.binding, input);
+          if (!checked.ok) return checked;
+          const approved = approveDelegation({
+            request: stored,
+            approverId: input.approverId,
+            leaseId: input.leaseId!,
+            now: input.now,
+            current: checked.value,
+            ...(input.leaseTtlMs === undefined ? {} : { leaseTtlMs: input.leaseTtlMs }),
+          });
+          if (!approved.ok) return approved;
+          txn.putRequest(approved.value.request);
+          txn.putLease(approved.value.lease);
+          return { ok: true, value: approved.value } as const;
         });
-        if (!approved.ok) return approved;
-        txn.putRequest(approved.value.request);
-        txn.putLease(approved.value.lease);
-        return { ok: true, value: approved.value } as const;
       });
     },
 
-    async cancel(input) {
-      return port.transaction((txn) => {
+    cancel(input) {
+      return telemetry.withSpan("vault.delegation.cancel", async () => port.transaction((txn) => {
         const stored = txn.getRequest(input.requestId);
         if (!stored) return { ok: false, reason: "not_found" } as const;
         if (stored.state === "pending" && input.now >= stored.expiresAt) {
@@ -194,22 +244,22 @@ export function createDelegationLedger(port: DelegationStorePort): DelegationLed
         if (!cancelled.ok) return cancelled;
         txn.putRequest(cancelled.value.request);
         return { ok: true, value: cancelled.value.request } as const;
-      });
+      }));
     },
 
-    async release(input) {
-      return port.transaction((txn) => {
+    release(input) {
+      return telemetry.withSpan("vault.delegation.release", async () => port.transaction((txn) => {
         const lease = txn.getLease(input.leaseId);
         if (!lease) return { ok: false, reason: "not_found" } as const;
         const released = releaseDelegationLease({ lease, now: input.now });
         if (!released.ok) return released;
         txn.putLease(released.value.lease);
         return { ok: true, value: released.value.lease } as const;
-      });
+      }));
     },
 
-    async admit(input) {
-      return port.transaction((txn): AdmissionOutcome => {
+    admit(input) {
+      return telemetry.withSpan("vault.delegation.admit", async () => port.transaction(async (txn): Promise<AdmissionOutcome> => {
         const request = txn.getRequest(input.requestId);
         if (!request) return { ok: false, reason: "not_found" };
         const existing = txn.findAttemptByOperationId(input.operationId);
@@ -220,8 +270,8 @@ export function createDelegationLedger(port: DelegationStorePort): DelegationLed
           ) {
             return { ok: false, reason: "duplicate_operation" };
           }
-          const mismatch = checkDelegationCurrent(request.binding, input.current, input.now);
-          if (mismatch !== null) return { ok: false, reason: mismatch };
+          const checked = await checkedCurrent(txn, request.binding, input);
+          if (!checked.ok) return checked;
           const lease = txn.getLease(existing.leaseId);
           return {
             ok: true,
@@ -243,23 +293,25 @@ export function createDelegationLedger(port: DelegationStorePort): DelegationLed
               request.state === "expired" ? "expired" : "lease_inactive",
           };
         }
+        const checked = await checkedCurrent(txn, request.binding, input);
+        if (!checked.ok) return checked;
         const admitted = admitDelegationLease({
           request,
           lease,
           attemptId: input.attemptId,
           operationId: input.operationId,
           now: input.now,
-          current: input.current,
+          current: checked.value,
         });
         if (!admitted.ok) return admitted;
         txn.putLease(admitted.value.lease);
         txn.putAttempt(admitted.value.attempt);
         return { ok: true, kind: "admitted", lease: admitted.value.lease, attempt: admitted.value.attempt };
-      });
+      }));
     },
 
-    async finish(input) {
-      return port.transaction((txn) => {
+    finish(input) {
+      return telemetry.withSpan("vault.delegation.finish", async () => port.transaction((txn) => {
         const attempt = txn.getAttempt(input.attemptId);
         if (!attempt || attempt.requestId !== input.requestId) {
           return { ok: false, reason: "not_found" } as const;
@@ -273,21 +325,22 @@ export function createDelegationLedger(port: DelegationStorePort): DelegationLed
         if (!finished.ok) return finished;
         txn.putAttempt(finished.value.attempt);
         return { ok: true, value: finished.value.attempt } as const;
-      });
+      }));
     },
 
-    async status(requestId, now) {
-      return port.read((view) => statusFrom(view, requestId, now));
+    status(requestId, now) {
+      return telemetry.withSpan("vault.delegation.status", async () =>
+        port.read((view) => statusFrom(view, requestId, now)));
     },
 
-    async history(now) {
-      return port.read((view) =>
-        view.listRequests()
-          .map((request) => statusFrom(view, request.id, now)!)
-          .sort((left, right) =>
-            left.request.createdAt - right.request.createdAt ||
-            left.request.id.localeCompare(right.request.id)),
-      );
+    history(now) {
+      return telemetry.withSpan("vault.delegation.history", async () =>
+        port.read((view) =>
+          view.listRequests()
+            .map((request) => statusFrom(view, request.id, now)!)
+            .sort((left, right) =>
+              left.request.createdAt - right.request.createdAt ||
+              left.request.id.localeCompare(right.request.id))));
     },
   };
 }
@@ -359,31 +412,35 @@ function stateFromSnapshot(snapshot?: DelegationSnapshot): MemoryState {
  * isolation. A transaction that throws commits nothing.
  */
 export function createMemoryDelegationStore(snapshot?: DelegationSnapshot): MemoryDelegationStore {
-  let state = stateFromSnapshot(snapshot);
+  let records = stateFromSnapshot(snapshot);
   let tail: Promise<unknown> = Promise.resolve();
 
   const store: MemoryDelegationStore = {
     transaction<T>(work: (txn: DelegationStoreTransaction) => T | Promise<T>): Promise<T> {
-      const run = tail.then(async () => {
-        const draft = cloneState(state);
-        const result = await work(transactionViewOf(draft));
-        state = draft;
-        return result;
+      return telemetry.withSpan("vault.delegation.memory_transaction", async () => {
+        const run = tail.then(async () => {
+          const draft = cloneState(records);
+          const result = await work(transactionViewOf(draft));
+          records = draft;
+          return result;
+        });
+        tail = run.then(() => undefined, () => undefined);
+        return run;
       });
-      tail = run.then(() => undefined, () => undefined);
-      return run;
     },
 
-    async read<T>(work: (view: DelegationStoreView) => T | Promise<T>): Promise<T> {
-      await tail;
-      return work(viewOf(cloneState(state)));
+    read<T>(work: (view: DelegationStoreView) => T | Promise<T>): Promise<T> {
+      return telemetry.withSpan("vault.delegation.memory_read", async () => {
+        await tail;
+        return work(viewOf(cloneState(records)));
+      });
     },
 
     snapshot(): DelegationSnapshot {
       return {
-        requests: [...state.requests.values()].map(clone),
-        leases: [...state.leases.values()].map(clone),
-        attempts: [...state.attempts.values()].map(clone),
+        requests: [...records.requests.values()].map(clone),
+        leases: [...records.leases.values()].map(clone),
+        attempts: [...records.attempts.values()].map(clone),
       };
     },
 

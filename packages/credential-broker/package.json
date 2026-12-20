@@ -1,6 +1,6 @@
 {
   "name": "@chester-hill-solutions/credential-broker",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Host-neutral provider credential broker with policy limits, OAuth2 tokens and response concealment",
   "type": "module",
   "license": "MIT",
@@ -23,7 +23,8 @@
   },
   "dependencies": {
     "@chester-hill-solutions/credential-catalog": "workspace:*",
-    "@chester-hill-solutions/vault": "workspace:*"
+    "@chester-hill-solutions/vault": "workspace:*",
+    "@chester-hill-solutions/telemetry": "https://raw.githubusercontent.com/chester-hill-solutions/cf-opencode/75d2f81e8458db0871c42ee4554e26510b5d8294/tools/vendor/chester-hill-solutions-telemetry-0.1.0.tgz"
   },
   "devDependencies": {
     "bun-types": "1.4.3",

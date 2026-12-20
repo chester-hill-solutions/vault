@@ -46,6 +46,17 @@ describe("key/value vault store", () => {
     expect(await store.listMetadata("ws")).toEqual([]);
   });
 
+  it("compare-and-set replaces only the matching ciphertext", async () => {
+    const { storage } = memoryStorage();
+    const store = createKeyValueVaultStore(storage);
+    expect(await store.compareAndSet!("ws", "api", "v3:abcd1234:old", "v3:abcd1234:new")).toBe(false);
+    await store.set("ws", "api", "v3:abcd1234:old");
+    expect(await store.compareAndSet!("ws", "api", "v3:abcd1234:stale", "v3:abcd1234:new")).toBe(false);
+    expect(await store.get("ws", "api")).toBe("v3:abcd1234:old");
+    expect(await store.compareAndSet!("ws", "api", "v3:abcd1234:old", "v3:abcd1234:new")).toBe(true);
+    expect(await store.get("ws", "api")).toBe("v3:abcd1234:new");
+  });
+
   it("requires atomic storage for reader-first writes and checks absence inside the transaction", async () => {
     const { storage } = memoryStorage();
     const master = "ab".repeat(32);
@@ -62,17 +73,6 @@ describe("key/value vault store", () => {
     await expect(reader.setSecret("ws", "api", "stale")).rejects.toMatchObject({ code: "VAULT_CONFLICT" });
     expect(await reader.getSecret("ws", "api")).toBe("concurrent");
     expect(await store.get("ws", "api")).toStartWith("v3:");
-  });
-
-  it("compare-and-set replaces only the matching ciphertext", async () => {
-    const { storage } = memoryStorage();
-    const store = createKeyValueVaultStore(storage);
-    expect(await store.compareAndSet!("ws", "api", "v3:abcd1234:old", "v3:abcd1234:new")).toBe(false);
-    await store.set("ws", "api", "v3:abcd1234:old");
-    expect(await store.compareAndSet!("ws", "api", "v3:abcd1234:stale", "v3:abcd1234:new")).toBe(false);
-    expect(await store.get("ws", "api")).toBe("v3:abcd1234:old");
-    expect(await store.compareAndSet!("ws", "api", "v3:abcd1234:old", "v3:abcd1234:new")).toBe(true);
-    expect(await store.get("ws", "api")).toBe("v3:abcd1234:new");
   });
 
   it("runs compare-and-set inside storage.transaction when the storage provides one", async () => {

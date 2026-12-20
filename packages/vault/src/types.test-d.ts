@@ -70,11 +70,18 @@ import {
   type DelegationResult,
 } from "./delegation.js";
 import {
+  createKeyValueDelegationStore,
+  type DelegationCurrentReader,
+  type DelegationKeyValueStorage,
+  type DelegationKeyValueStoreOptions,
+} from "./delegation-key-value-store.js";
+import {
   createDelegationLedger,
   createMemoryDelegationStore,
   type AdmitDelegationInput,
   type AdmissionOutcome,
   type DecideDelegationInput,
+  type DelegationCurrentCheck,
   type DelegationLedger,
   type DelegationSnapshot,
   type DelegationStatus,
@@ -390,3 +397,23 @@ void _fixtureForTransaction;
 // @ts-expect-error Admission inputs require a Decision current identity.
 const _badAdmit: AdmitDelegationInput = { requestId: "r", operationId: "o", attemptId: "a", now: 1 };
 void _badAdmit;
+
+// Transactional key/value delegation adapter requires a transaction() unit.
+declare const txnStorage: DelegationKeyValueStorage;
+const _currentReader: DelegationCurrentReader = async (bound, txn) => {
+  const _stored = await txn.get<{ revision: string }>("connection");
+  void _stored;
+  return bound.credentialRevision.length > 0 && delegationCurrent ? delegationCurrent : null;
+};
+const _currentCheck: DelegationCurrentCheck = (bound) =>
+  bound.credentialRevision.length > 0 ? Promise.resolve(delegationCurrent) : null;
+const _kvOptions: DelegationKeyValueStoreOptions = {
+  scope: "tenant:agent",
+  prefix: "delegation:",
+  recheckCurrent: _currentReader,
+};
+const _kvPort: DelegationStorePort = createKeyValueDelegationStore(txnStorage, _kvOptions);
+// @ts-expect-error A storage without transaction() is not a durable delegation backend.
+createKeyValueDelegationStore(kvStorage, { scope: "tenant:agent" });
+void _currentCheck;
+void _kvPort;
