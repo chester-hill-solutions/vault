@@ -1,6 +1,6 @@
 {
   "name": "@chester-hill-solutions/credential-catalog",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Provider credential descriptors and fixed-host, read-only credential verification",
   "type": "module",
   "license": "MIT",

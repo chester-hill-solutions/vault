@@ -46,6 +46,24 @@ describe("key/value vault store", () => {
     expect(await store.listMetadata("ws")).toEqual([]);
   });
 
+  it("requires atomic storage for reader-first writes and checks absence inside the transaction", async () => {
+    const { storage } = memoryStorage();
+    const master = "ab".repeat(32);
+    expect(() => new Vault(createKeyValueVaultStore(storage), master, "reader-first")).toThrow("atomic");
+    const winner = new Vault(createKeyValueVaultStore(storage), master);
+    const store = createKeyValueVaultStore({
+      ...storage,
+      async transaction(closure) {
+        await winner.setSecret("ws", "api", "concurrent");
+        return closure(storage);
+      },
+    });
+    const reader = new Vault(store, master, "reader-first");
+    await expect(reader.setSecret("ws", "api", "stale")).rejects.toMatchObject({ code: "VAULT_CONFLICT" });
+    expect(await reader.getSecret("ws", "api")).toBe("concurrent");
+    expect(await store.get("ws", "api")).toStartWith("v3:");
+  });
+
   it("compare-and-set replaces only the matching ciphertext", async () => {
     const { storage } = memoryStorage();
     const store = createKeyValueVaultStore(storage);

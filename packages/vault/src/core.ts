@@ -29,6 +29,7 @@ export { createD1VaultStore, VAULT_D1_DDL } from "./d1-store.js";
 export type { D1DatabaseLike, D1StatementLike, D1ResultLike } from "./d1-store.js";
 export {
   encrypt,
+  encryptForWrite,
   decrypt,
   deriveWorkspaceKey,
   keyFingerprint,
@@ -37,7 +38,7 @@ export {
   secretAssociatedData,
   CIPHERTEXT_VERSION,
 } from "./encryption.js";
-export type { ParsedCiphertext } from "./encryption.js";
+export type { ParsedCiphertext, VaultWriteMode } from "./encryption.js";
 export { createSecretIntake } from "./request.js";
 export type {
   SecretIntake,

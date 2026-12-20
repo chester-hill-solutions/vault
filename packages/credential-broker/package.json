@@ -1,6 +1,6 @@
 {
   "name": "@chester-hill-solutions/credential-broker",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Host-neutral provider credential broker with policy limits, OAuth2 tokens and response concealment",
   "type": "module",
   "license": "MIT",

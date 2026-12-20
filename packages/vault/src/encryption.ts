@@ -168,6 +168,23 @@ export async function encrypt(
   keyRef: string,
   associatedData?: string,
 ): Promise<string> {
+  return encryptForWrite(plaintext, key, keyRef, { mode: "v3", previous: null }, associatedData);
+}
+
+export type VaultWriteMode = "v3" | "reader-first";
+
+/** Only a reader-first deployment may create v2 records. Callers must guard
+ * the write against replacement of the observed row, including absence. */
+export async function encryptForWrite(
+  plaintext: string,
+  key: CryptoKey,
+  keyRef: string,
+  { mode, previous }: { mode: VaultWriteMode; previous: string | null },
+  associatedData?: string,
+): Promise<string> {
+  if (mode !== "v3" && mode !== "reader-first") throw new TypeError("Invalid Vault write mode");
+  const legacy = mode === "reader-first" && (previous === null || parseCiphertext(previous).version === "v2");
+  if (legacy) associatedData = undefined;
   if (!KEY_REF_PATTERN.test(keyRef)) {
     throw new VaultKeyError(
       `Key reference "${keyRef}" is not allowed; use letters, digits, dot, underscore or dash.`,
@@ -188,7 +205,7 @@ export async function encrypt(
   const combined = new Uint8Array(iv.length + encrypted.byteLength);
   combined.set(iv);
   combined.set(new Uint8Array(encrypted), iv.length);
-  return `${CIPHERTEXT_VERSION}:${keyRef}:${toBase64(combined)}`;
+  return `${legacy ? "v2" : CIPHERTEXT_VERSION}:${keyRef}:${toBase64(combined)}`;
 }
 
 /**

@@ -1,4 +1,21 @@
-# Release and compatibility evidence — D0 through R2
+# Reader-first release after b76be47
+
+Run `bun install --frozen-lockfile --ignore-scripts`, `bun run typecheck`,
+`bun run test` and `bun run verify`. The latter checks both consumer archives
+at Aboiteau `295424a95529676e3f0b54922541d5687dea7331` against the hashes
+in `verify.sh` and the local build. With Bun 1.4.4 and cached public packages,
+`VENDORED=/absolute/path/to/tools/vendor bun run release:fixture` produced
+identical archives twice and passed offline install, smoke and typecheck.
+The broker fixture is 0.1.1 for changed dependency pins only; it is not adopted.
+
+Stage all readers including restore and rollback builds with `reader-first`
+before considering a separate v3 writer release. No read changes storage.
+Retain every required key and revocation record. Roll back only to a dual
+reader once any v3 row exists; never re-encode it as v2. On a conditional
+conflict reload authoritative state and recheck authorization before retry.
+A v2-only rollback is limited to stores proven never to have received v3.
+
+## Historical evidence — D0 through R2
 
 Synthetic data only. No commits, pushes, publishing, deployments, live providers or production data.
 Source revision: `5c1a53c` plus the current uncommitted working tree (vault 0.10.0, credential-catalog 0.5.0, credential-broker 0.1.0).
@@ -15,7 +32,7 @@ Archives are created with `bun pm pack --ignore-scripts` in isolated staging (fi
 | `@chester-hill-solutions/credential-catalog` | 0.5.0 | `chester-hill-solutions-credential-catalog-0.5.0.tgz` | `0a412fc0e00cc8bc6c88a77814ea00e1a9fcf82f2df90129f4fb31393a6c191a` |
 | `@chester-hill-solutions/credential-broker` | 0.1.0 | `chester-hill-solutions-credential-broker-0.1.0.tgz` | `9afc3ccebab61b9c1901e722f7fc440b057c0d850c9bc3d424f0c0bf95836100` |
 
-Pinned historical archives remain untouched in `verify.sh` (vault 0.9.0 `17c45e1e…`, catalog 0.4.0 `4d5be979…`); new versions and hashes differ. `bun run verify` was not run and is expected to report archive divergence on this evolved tree.
+Pinned historical archives were pinned in the historical `verify.sh` (vault 0.9.0 `17c45e1e…`, catalog 0.4.0 `4d5be979…`); new versions and hashes differ. `bun run verify` was not run and is expected to report archive divergence on this evolved tree.
 
 ## Verification log
 

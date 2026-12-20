@@ -385,3 +385,43 @@ describe("Vault ciphertext binding and rotation safety", () => {
     expect(await rotator.getSecret("ws", "target")).toBe("legacy-value");
   });
 });
+
+describe("reader-first rollout", () => {
+  it("rotates keys without upgrading v2 or downgrading bound rows on rollback", async () => {
+    const store = createInMemoryVaultStore();
+    const old = new Vault(store, MASTER_KEY_A, "reader-first");
+    await old.setSecret("ws", "legacy", "before");
+    expect(await old.reencryptSecret("ws", "legacy")).toBe(false);
+    await new Vault(store, MASTER_KEY_A).setSecret("ws", "bound", "new");
+    const rollback = new Vault(store, {
+      activeKeyId: "b", keys: { a: MASTER_KEY_A, b: MASTER_KEY_B },
+    }, "reader-first");
+    expect(await rollback.reencryptWorkspace("ws")).toBe(2);
+    expect(await store.get("ws", "legacy")).toStartWith("v2:");
+    expect(await store.get("ws", "bound")).toStartWith("v3:");
+    const current = new Vault(store, MASTER_KEY_B);
+    expect(await current.getSecret("ws", "legacy")).toBe("before");
+    expect(await current.getSecret("ws", "bound")).toBe("new");
+    await rollback.setSecret("ws", "bound", "updated");
+    await store.set("ws", "copy", (await store.get("ws", "bound"))!);
+    await expect(rollback.getSecret("ws", "copy")).rejects.toBeInstanceOf(VaultKeyError);
+  });
+
+  it("does not overwrite a concurrent v3 insert or resurrect a deleted credential", async () => {
+    const store = createInMemoryVaultStore();
+    const writer = new Vault(store, MASTER_KEY_A);
+    const stale = new Vault({
+      ...store,
+      async get(workspace, key) {
+        const prior = await store.get(workspace, key);
+        if (prior === null) await writer.setSecret(workspace, key, "winner");
+        else await writer.deleteSecret(workspace, key);
+        return prior;
+      },
+    }, MASTER_KEY_A, "reader-first");
+    await expect(stale.setSecret("ws", "token", "lost")).rejects.toMatchObject({ code: "VAULT_CONFLICT" });
+    expect(await writer.getSecret("ws", "token")).toBe("winner");
+    await expect(stale.setSecret("ws", "token", "lost")).rejects.toMatchObject({ code: "VAULT_CONFLICT" });
+    expect(await writer.getSecret("ws", "token")).toBeNull();
+  });
+});
