@@ -174,6 +174,17 @@ describe("createD1VaultStore", () => {
     expect(await store.get("ws-2", "secret")).toBe("v2:abcd1234:BBBB");
   });
 
+  it("compare-and-set replaces only the matching ciphertext", async () => {
+    const { db } = createTestD1();
+    const store = createD1VaultStore(db);
+    expect(await store.compareAndSet!("ws-cas", "api", "v3:a:old", "v3:a:new")).toBe(false);
+    await store.set("ws-cas", "api", "v3:a:old");
+    expect(await store.compareAndSet!("ws-cas", "api", "v3:a:stale", "v3:a:new")).toBe(false);
+    expect(await store.get("ws-cas", "api")).toBe("v3:a:old");
+    expect(await store.compareAndSet!("ws-cas", "api", "v3:a:old", "v3:a:new")).toBe(true);
+    expect(await store.get("ws-cas", "api")).toBe("v3:a:new");
+  });
+
   it("stores ciphertext rather than plaintext", async () => {
     const { db, sqlite } = createTestD1();
     const vault = new Vault(createD1VaultStore(db), TEST_MASTER_KEY);
@@ -183,7 +194,7 @@ describe("createD1VaultStore", () => {
     const row = sqlite
       .prepare("SELECT encrypted_value FROM vault_secret WHERE workspace_id = ?")
       .get("ws-raw") as { encrypted_value: string };
-    expect(row.encrypted_value).toContain("v2:");
+    expect(row.encrypted_value).toContain("v3:");
     expect(row.encrypted_value).not.toContain("super-secret-value");
   });
 

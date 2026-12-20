@@ -4,10 +4,11 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "bun run --cwd packages/vault build && bun run --cwd packages/credential-catalog build",
-    "typecheck": "bun run --cwd packages/vault typecheck && bun run --cwd packages/credential-catalog typecheck",
-    "test": "bun run --cwd packages/vault test && bun run --cwd packages/credential-catalog test",
-    "verify": "bash verify.sh"
+    "build": "bun run --cwd packages/vault build && bun run --cwd packages/credential-catalog build && bun run --cwd packages/credential-broker build",
+    "typecheck": "bun run --cwd packages/vault typecheck && bun run --cwd packages/credential-catalog typecheck && bun run --cwd packages/credential-broker typecheck",
+    "test": "bun run --cwd packages/vault test && bun run --cwd packages/credential-catalog test && bun run --cwd packages/credential-broker test",
+    "verify": "bash verify.sh",
+    "release:fixture": "bun run scripts/release-fixture.ts"
   },
   "name": "chs-vault-source"
 }

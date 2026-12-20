@@ -1,5 +1,6 @@
 import { SpanStatusCode, trace, type Span } from "@opentelemetry/api";
 
+import { requestOAuth2AccessToken } from "./oauth.js";
 import type { AuthStyle, ProviderCredentialDescriptor, VerifyResult } from "./types.js";
 
 const DEFAULT_TIMEOUT_MS = 5_000;
@@ -11,9 +12,6 @@ const TRUSTED_HOSTS: Record<string, string> = {
   cloudflare: "api.cloudflare.com",
   github: "api.github.com",
   "google-search-console": "www.googleapis.com",
-};
-const TRUSTED_TOKEN_HOSTS: Record<string, string> = {
-  "google-search-console": "oauth2.googleapis.com",
 };
 const TIMEOUT = Symbol("timeout");
 
@@ -95,6 +93,7 @@ export async function resolveAuthorization(
   values: Record<string, string>,
   fetcher: typeof fetch,
   signal: AbortSignal,
+  timeoutMs?: number,
 ): Promise<AuthResolution> {
   const auth = descriptor.auth;
   if (auth.type !== "oauth2") {
@@ -107,13 +106,20 @@ export async function resolveAuthorization(
 
   const run = async (span?: Span): Promise<AuthResolution> => {
     try {
-      const result = await exchange();
+      const result = await requestOAuth2AccessToken(descriptor, values, {
+        fetch: fetcher,
+        signal,
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      });
+      const resolution: AuthResolution = result.ok
+        ? { ok: true, header: ["Authorization", `Bearer ${result.accessToken}`] }
+        : { ok: false, reason: result.reason };
       try {
-        span?.setStatus({ code: result.ok ? SpanStatusCode.OK : SpanStatusCode.ERROR });
+        span?.setStatus({ code: resolution.ok ? SpanStatusCode.OK : SpanStatusCode.ERROR });
       } catch {
         // Telemetry is best effort; preserve the authorization decision.
       }
-      return result;
+      return resolution;
     } catch (error) {
       try {
         span?.setStatus({ code: SpanStatusCode.ERROR });
@@ -128,61 +134,6 @@ export async function resolveAuthorization(
         // A broken exporter must not change the decision.
       }
     }
-  };
-
-  const exchange = async (): Promise<AuthResolution> => {
-    const trustedTokenHost = TRUSTED_TOKEN_HOSTS[descriptor.id];
-    if (
-      !trustedTokenHost ||
-      auth.tokenHost !== trustedTokenHost ||
-      auth.tokenPath !== "/token"
-    ) {
-      return { ok: false, reason: "bad_response" };
-    }
-
-    const clientId = readCredential(values, auth.clientIdField);
-    const clientSecret = readCredential(values, auth.clientSecretField);
-    const refreshToken = readCredential(values, auth.refreshTokenField);
-    if (!clientId || !clientSecret || !refreshToken) {
-      return { ok: false, reason: "bad_response" };
-    }
-
-  const response = await fetcher(`https://${auth.tokenHost}${auth.tokenPath}`, {
-    method: "POST",
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/x-www-form-urlencoded",
-    },
-    body: new URLSearchParams({
-      client_id: clientId,
-      client_secret: clientSecret,
-      refresh_token: refreshToken,
-      grant_type: "refresh_token",
-    }),
-    redirect: "manual",
-    signal,
-  });
-
-  if (response.status !== 200) {
-    // invalid_grant is a 400; both it and 401 mean the credential is no longer valid.
-    const reason =
-      response.status === 400 || response.status === 401
-        ? "unauthorized"
-        : mappedFailure(response.status).reason ?? "bad_response";
-    return { ok: false, reason };
-  }
-
-  let body: unknown;
-  try {
-    body = await response.json();
-  } catch {
-    return { ok: false, reason: "bad_response" };
-  }
-  const token = (body as { access_token?: unknown })?.access_token;
-  if (typeof token !== "string" || token.length === 0) {
-    return { ok: false, reason: "bad_response" };
-  }
-  return { ok: true, header: ["Authorization", `Bearer ${token}`] };
   };
 
   try {
@@ -293,15 +244,24 @@ export function verifyCredential(
     let timedOut = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
-    const authorization = await resolveAuthorization(
-      descriptor,
-      values,
-      fetcher,
-      controller.signal,
-    );
-    if (!authorization.ok) return { ok: false, reason: authorization.reason };
+    const deadline = new Promise<typeof TIMEOUT>((resolve) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+        resolve(TIMEOUT);
+      }, timeoutMs);
+    });
 
-    const request = async (): Promise<VerifyResult> => {
+    const probe = async (): Promise<VerifyResult> => {
+      const authorization = await resolveAuthorization(
+        descriptor,
+        values,
+        fetcher,
+        controller.signal,
+        timeoutMs,
+      );
+      if (!authorization.ok) return { ok: false, reason: authorization.reason };
+
       const response = await fetcher(url, {
         method: descriptor.verify.method,
         headers: {
@@ -342,19 +302,12 @@ export function verifyCredential(
       }
     };
 
-    const deadline = new Promise<typeof TIMEOUT>((resolve) => {
-      timer = setTimeout(() => {
-        timedOut = true;
-        controller.abort();
-        resolve(TIMEOUT);
-      }, timeoutMs);
-    });
-
     try {
-      const result = await Promise.race([request(), deadline]);
-      return result === TIMEOUT ? { ok: false, reason: "timeout" } : result;
+      const result = await Promise.race([probe(), deadline]);
+      if (result === TIMEOUT) return { ok: false, reason: "timeout" };
+      return result;
     } catch {
-      return { ok: false, reason: timedOut ? "timeout" : "network" };
+      return { ok: false, reason: timedOut || controller.signal.aborted ? "timeout" : "network" };
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }

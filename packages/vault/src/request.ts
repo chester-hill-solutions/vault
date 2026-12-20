@@ -224,7 +224,7 @@ export function createSecretIntake(options: SecretIntakeOptions): SecretIntake {
 
     function cancel(id: string): boolean {
       const record = records.get(id);
-      if (!record || record.stage !== "pending") return false;
+      if (!record || record.stage !== "pending" || record.submitting) return false;
       record.stage = "cancelled";
       record.settledAt = now();
       return true;
@@ -249,7 +249,23 @@ export function createSecretIntake(options: SecretIntakeOptions): SecretIntake {
         }
         return errorResponse(403, "Request refused", "This link is not valid for that submission.");
       }
+      // Reading the body yields, so the link may have been cancelled, used or
+      // expired since handle() checked it. Re-check before acting on it.
+      if (record.stage !== "pending") {
+        if (record.stage === "cancelled") {
+          return errorResponse(410, "Request cancelled", "Nothing was stored.");
+        }
+        if (record.stage === "received") {
+          return errorResponse(409, "Already stored", "This link has already stored a secret.");
+        }
+        return errorResponse(410, "Link expired", "Ask the agent for a new link.");
+      }
       if (form.get("action") === "cancel") {
+        // A write already in flight is no longer cancellable: claiming
+        // "Nothing was stored" here would be false if the write succeeds.
+        if (record.submitting) {
+          return errorResponse(409, "Already submitting", "This secret is already being stored and can no longer be cancelled.");
+        }
         record.stage = "cancelled";
         record.settledAt = now();
         return page("Request cancelled", "<p>Nothing was stored. You can close this tab.</p>");

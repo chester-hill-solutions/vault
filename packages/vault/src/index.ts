@@ -30,6 +30,7 @@ export {
   keyFingerprint,
   parseCiphertext,
   parseMasterKey,
+  secretAssociatedData,
   CIPHERTEXT_VERSION,
 } from "./encryption.js";
 export type { ParsedCiphertext } from "./encryption.js";
@@ -52,18 +53,72 @@ export type {
   SecretRequestAuditAction,
   SecretRequestAuditEvent,
 } from "./request.js";
-export { createCredentialRedactor, createRedactor } from "./redact.js";
+export { createCredentialRedactor, createRedactor, createSecretConcealer } from "./redact.js";
 export type {
   CredentialFieldDescriptor,
   CredentialRedactOptions,
   RedactOptions,
   Redactor,
+  SecretConcealer,
+  SecretConcealerOptions,
 } from "./redact.js";
 export { createCredentialOperation } from "./credential-operation.js";
 export type {
+  CredentialOperationAdmission,
+  CredentialOperationAdmissionDecision,
   CredentialOperationAudit,
+  CredentialOperationClassification,
   CredentialOperationGrant,
   CredentialOperationOptions,
+  CredentialOperationOutcome,
   CredentialOperationRequest,
   CredentialOperationResult,
 } from "./credential-operation.js";
+export {
+  DELEGATION_DEDUPE_WINDOW_MS,
+  DELEGATION_RETENTION_MS,
+  PILOT_LEASE_TTL_MS,
+  PILOT_MAX_USES,
+  PILOT_PENDING_TTL_MS,
+  admitDelegationLease,
+  approveDelegation,
+  cancelDelegation,
+  checkDelegationCurrent,
+  createDelegationRequest,
+  denyDelegation,
+  effectiveLeaseState,
+  effectiveRequestState,
+  expireDelegationRequest,
+  finishDelegationAttempt,
+  releaseDelegationLease,
+  sameDelegationBinding,
+  snapshotDelegationBinding,
+} from "./delegation.js";
+export type {
+  DelegationAttempt,
+  DelegationAttemptState,
+  DelegationBinding,
+  DelegationCurrent,
+  DelegationIdentity,
+  DelegationLease,
+  DelegationLeaseState,
+  DelegationRefusal,
+  DelegationRequest,
+  DelegationRequestState,
+  DelegationResult,
+} from "./delegation.js";
+export { createDelegationLedger, createMemoryDelegationStore } from "./delegation-store.js";
+export type {
+  AdmitDelegationInput,
+  AdmissionOutcome,
+  DecideDelegationInput,
+  DelegationLedger,
+  DelegationSnapshot,
+  DelegationStatus,
+  DelegationStorePort,
+  DelegationStoreTransaction,
+  DelegationStoreView,
+  FinishDelegationInput,
+  IssueDelegationInput,
+  MemoryDelegationStore,
+} from "./delegation-store.js";

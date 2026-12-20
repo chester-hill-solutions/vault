@@ -77,6 +77,16 @@ describe("createPostgresVaultStore", () => {
     expect((await vault.listSecrets("ws-list")).sort()).toEqual(["key-a", "key-b"]);
   });
 
+  it("compare-and-set replaces only the matching ciphertext", async () => {
+    const store = createPostgresVaultStore(db);
+    expect(await store.compareAndSet!("ws-cas", "api", "v3:a:old", "v3:a:new")).toBe(false);
+    await store.set("ws-cas", "api", "v3:a:old");
+    expect(await store.compareAndSet!("ws-cas", "api", "v3:a:stale", "v3:a:new")).toBe(false);
+    expect(await store.get("ws-cas", "api")).toBe("v3:a:old");
+    expect(await store.compareAndSet!("ws-cas", "api", "v3:a:old", "v3:a:new")).toBe(true);
+    expect(await store.get("ws-cas", "api")).toBe("v3:a:new");
+  });
+
   it("stores ciphertext rather than plaintext", async () => {
     const vault = new Vault(createPostgresVaultStore(db), TEST_MASTER_KEY);
 
@@ -84,7 +94,7 @@ describe("createPostgresVaultStore", () => {
 
     const stored = await createPostgresVaultStore(db).get("ws-cipher", "api-key");
     expect(stored).not.toContain("re_abc123");
-    expect(stored).toStartWith("v2:");
+    expect(stored).toStartWith("v3:");
   });
 
   it("describes a secret without its value", async () => {

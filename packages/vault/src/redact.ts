@@ -203,3 +203,207 @@ export function createCredentialRedactor(
     },
   };
 }
+
+export interface SecretConcealerOptions {
+  /** Secret values to conceal. Every listed value is treated as a secret. */
+  secrets: readonly string[];
+  /** Replacement text; defaults to `[redacted]`. */
+  replacement?: string;
+  /**
+   * Also conceal URL-encoded, JSON-escaped, and base64 (standard/url-safe,
+   * padded/unpadded) forms. Defaults to true.
+   */
+  encoded?: boolean;
+  /**
+   * Secrets shorter than this are ignored so short words do not shred
+   * ordinary output. Defaults to 3, matching the command-masking reference.
+   */
+  minLength?: number;
+  /**
+   * Apply the KEY=value / Bearer heuristic rules after exact replacement.
+   * Defaults to false: a declared secret list should not mangle prose. In
+   * `push`, patterns run per emitted chunk, so a heuristic match split across
+   * chunks may be missed; declared secrets stay concealed across chunks.
+   */
+  patterns?: boolean;
+}
+
+export interface SecretConcealer {
+  /** Replace every full or encoded occurrence in a complete string. */
+  redact(text: unknown): string;
+  /**
+   * Replace occurrences in a streamed chunk. A raw tail that could grow into
+   * a secret is held until the next chunk or {@link flush}.
+   */
+  push(chunk: unknown): string;
+  /** Emit and clear any held tail. Call when the stream ends. */
+  flush(): string;
+}
+
+function base64OfBytes(bytes: Uint8Array): string {
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  }
+  return btoa(binary);
+}
+
+function encodedSecretVariants(secret: string): string[] {
+  const variants = new Set<string>([secret]);
+  const json = JSON.stringify(secret).slice(1, -1);
+  if (json) variants.add(json);
+  const uri = encodeURIComponent(secret);
+  if (uri) {
+    variants.add(uri);
+    variants.add(uri.replace(/%[0-9A-F]{2}/g, (escape) => escape.toLowerCase()));
+  }
+  const standard = base64OfBytes(new TextEncoder().encode(secret));
+  variants.add(standard);
+  variants.add(standard.replace(/=+$/, ""));
+  const urlSafe = standard.replace(/\+/g, "-").replace(/\//g, "_");
+  variants.add(urlSafe);
+  variants.add(urlSafe.replace(/=+$/, ""));
+  return [...variants].filter((value) => value.length > 0);
+}
+
+/**
+ * Conceals declared secrets in agent-visible output and brokered responses.
+ *
+ * Unlike `createRedactor`, every listed secret is masked at any length above
+ * `minLength` and encoded forms are covered too, so a provider echoing the
+ * value in JSON, a URL, or base64 does not leak it. `push` supports command
+ * output streamed in arbitrary chunks.
+ */
+export function createSecretConcealer(
+  options: SecretConcealerOptions,
+): SecretConcealer {
+  if (options === undefined || options === null || typeof options !== "object") {
+    throw new TypeError("Redact options must be an object");
+  }
+  if (!Array.isArray(options.secrets)) {
+    throw new TypeError("Secret concealer secrets must be an array");
+  }
+  for (const secret of options.secrets) {
+    if (typeof secret !== "string") {
+      throw new TypeError("Secret concealer secrets entries must be strings");
+    }
+  }
+  const replacement = resolveReplacement(options.replacement);
+  const minLength = options.minLength ?? 3;
+  if (!Number.isInteger(minLength) || minLength < 1) {
+    throw new TypeError("Secret concealer minLength must be a positive integer");
+  }
+  if (options.encoded !== undefined && typeof options.encoded !== "boolean") {
+    throw new TypeError("Secret concealer encoded must be a boolean");
+  }
+  if (options.patterns !== undefined && typeof options.patterns !== "boolean") {
+    throw new TypeError("Secret concealer patterns must be a boolean");
+  }
+  const encoded = options.encoded ?? true;
+  const patterns = options.patterns ?? false;
+
+  const variants = new Set<string>();
+  for (const secret of options.secrets) {
+    if (secret.length < minLength) continue;
+    for (const variant of encoded ? encodedSecretVariants(secret) : [secret]) {
+      if (variant.length >= minLength) variants.add(variant);
+    }
+  }
+  const values = [...variants];
+  const exactValues = createExactMatcher(values);
+  const prefixes = new Set<string>();
+  let maxLength = 0;
+  for (const value of values) {
+    maxLength = Math.max(maxLength, value.length);
+    for (let length = 1; length < value.length; length++) {
+      prefixes.add(value.slice(0, length));
+    }
+  }
+
+  function maskComplete(text: string): string {
+    let result = exactValues ? text.replace(exactValues, () => replacement) : text;
+    if (patterns) result = applyPatternRules(result, replacement);
+    return result;
+  }
+
+  function lastMatch(text: string): { start: number; end: number } | undefined {
+    if (!exactValues) return undefined;
+    exactValues.lastIndex = 0;
+    let last: { start: number; end: number } | undefined;
+    let match: RegExpExecArray | null;
+    while ((match = exactValues.exec(text)) !== null) {
+      if (match[0].length === 0) {
+        exactValues.lastIndex += 1;
+        continue;
+      }
+      last = { start: match.index, end: match.index + match[0].length };
+    }
+    exactValues.lastIndex = 0;
+    return last;
+  }
+
+  let pending = "";
+
+  function redact(text: unknown): string {
+    if (typeof text !== "string") return "";
+    try {
+      return maskComplete(text);
+    } catch {
+      return "";
+    }
+  }
+
+  return {
+    redact,
+    push(chunk: unknown): string {
+      if (typeof chunk !== "string" || chunk.length === 0) return "";
+      try {
+        if (prefixes.size === 0) {
+          const output = maskComplete(chunk);
+          return pending === "" ? output : redact(pending + output);
+        }
+        pending += chunk;
+        const matched = lastMatch(pending);
+        let hold = 0;
+        if (matched) {
+          // A complete match at the tail may be a proper prefix of a longer
+          // value (e.g. unpadded base64 before its padding arrives). Hold the
+          // whole match instead of replacing the shorter form early.
+          const fromMatch = pending.slice(matched.start);
+          if (prefixes.has(fromMatch)) {
+            hold = fromMatch.length;
+          } else {
+            const trailing = pending.slice(matched.end);
+            const limit = Math.min(trailing.length, maxLength - 1);
+            for (let length = limit; length > 0; length--) {
+              if (prefixes.has(trailing.slice(trailing.length - length))) {
+                hold = length;
+                break;
+              }
+            }
+          }
+        } else {
+          const limit = Math.min(pending.length, maxLength - 1);
+          for (let length = limit; length > 0; length--) {
+            if (prefixes.has(pending.slice(pending.length - length))) {
+              hold = length;
+              break;
+            }
+          }
+        }
+        const keep = hold === 0 ? "" : pending.slice(pending.length - hold);
+        const safe = pending.slice(0, pending.length - hold);
+        pending = keep;
+        return maskComplete(safe);
+      } catch {
+        pending = "";
+        return "";
+      }
+    },
+    flush(): string {
+      const rest = pending;
+      pending = "";
+      return redact(rest);
+    },
+  };
+}

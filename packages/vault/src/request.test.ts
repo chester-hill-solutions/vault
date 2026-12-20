@@ -37,6 +37,24 @@ function submit(path: string, token: string, value: string, extra: Record<string
   });
 }
 
+function delayedSubmit(path: string, token: string, value: string, extra: Record<string, string> = {}) {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const bytes = new TextEncoder().encode(new URLSearchParams({ token, value, ...extra }).toString());
+  const request = new Request(`${BASE}${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        await gate;
+        controller.enqueue(bytes);
+        controller.close();
+      },
+    }),
+  });
+  return { request, release };
+}
+
 function intake(overrides: Partial<Parameters<typeof createSecretIntake>[0]> = {}) {
   const write = writer();
   const events: SecretRequestAuditEvent[] = [];
@@ -187,5 +205,70 @@ describe("secret intake", () => {
     expect(() => subject.request(input({ key: "third.key" }))).toThrow("Too many pending");
     expect(() => createSecretIntake({ write: writer(), pathPrefix: "secret" })).toThrow(TypeError);
     expect(() => createSecretIntake({ write: writer(), pathPrefix: "/secret/" })).toThrow(TypeError);
+  });
+
+  test("refuses cancellation while a write is in flight instead of claiming nothing was stored", async () => {
+    let release!: () => void;
+    const stored: string[] = [];
+    const subject = createSecretIntake({
+      write: {
+        async setSecret(_workspaceId, _key, value) {
+          await new Promise<void>((resolve) => { release = resolve; });
+          stored.push(value);
+        },
+      },
+      now: () => 1_800_000_000_000,
+      randomBytes: sequenceRandom(),
+    });
+    const ticket = subject.request({ workspaceId: "ws-1", key: "github.token", label: "GitHub token" });
+    const html = await (await subject.handle(new Request(`${BASE}${ticket.path}`))).text();
+    const token = formToken(html);
+    const first = subject.handle(submit(ticket.path, token, "secret-value"));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    expect(subject.cancel(ticket.id)).toBe(false);
+    const cancel = await subject.handle(submit(ticket.path, token, "", { action: "cancel" }));
+    expect(cancel.status).toBe(409);
+    expect(await cancel.text()).not.toContain("Nothing was stored");
+    expect(subject.result(ticket.id)?.stage).toBe("pending");
+
+    release();
+    expect((await first).status).toBe(200);
+    expect(stored).toEqual(["secret-value"]);
+    expect(subject.result(ticket.id)?.stage).toBe("received");
+  });
+
+  test("does not write a submission whose link was cancelled while its body was still arriving", async () => {
+    const { subject, write, input } = intake();
+    const ticket = subject.request(input());
+    const token = formToken(await (await subject.handle(new Request(`${BASE}${ticket.path}`))).text());
+    const { request, release } = delayedSubmit(ticket.path, token, "late-secret");
+    const pending = subject.handle(request);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    expect(subject.cancel(ticket.id)).toBe(true);
+    release();
+    const response = await pending;
+    expect(response.status).toBe(410);
+    expect(await response.text()).toContain("Nothing was stored");
+    expect(write.writes).toHaveLength(0);
+    expect(subject.result(ticket.id)?.stage).toBe("cancelled");
+  });
+
+  test("does not report a stored secret as cancelled when another submission stored it first", async () => {
+    const { subject, write, input } = intake();
+    const ticket = subject.request(input());
+    const token = formToken(await (await subject.handle(new Request(`${BASE}${ticket.path}`))).text());
+    const { request: cancelRequest, release } = delayedSubmit(ticket.path, token, "", { action: "cancel" });
+    const pendingCancel = subject.handle(cancelRequest);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    const stored = await subject.handle(submit(ticket.path, token, "stored-secret"));
+    expect(stored.status).toBe(200);
+    const cancel = await (async () => { release(); return pendingCancel; })();
+    expect(cancel.status).toBe(409);
+    expect(await cancel.text()).not.toContain("Nothing was stored");
+    expect(write.writes).toHaveLength(1);
+    expect(subject.result(ticket.id)?.stage).toBe("received");
   });
 });

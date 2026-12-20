@@ -75,6 +75,23 @@ export function createPostgresVaultStore(db: DB): VaultStore {
       });
     },
 
+    compareAndSet(workspaceId, key, expected, value) {
+      return operation(async () => {
+        const changed = await db
+          .update(vaultSecrets)
+          .set({ encryptedValue: value, updatedAt: new Date() })
+          .where(
+            and(
+              eq(vaultSecrets.workspaceId, workspaceId),
+              eq(vaultSecrets.key, key),
+              eq(vaultSecrets.encryptedValue, expected),
+            ),
+          )
+          .returning({ id: vaultSecrets.id });
+        return changed.length > 0;
+      });
+    },
+
     listMetadata(workspaceId, options) {
       return operation(async () => {
         const rows = await db

@@ -151,6 +151,18 @@ describe("verifyCredential", () => {
     ).toEqual({ ok: false, reason: "timeout" });
   });
 
+  test("times out a hanging OAuth2 token exchange with the overall deadline", async () => {
+    const fetch = (() => new Promise<Response>(() => {})) as typeof globalThis.fetch;
+    const started = Date.now();
+    const result = await verifyCredential(
+      googleSearchConsole,
+      { clientId: "client-123", clientSecret: "client-secret", refreshToken: "refresh-123" },
+      { fetch, timeoutMs: 1 },
+    );
+    expect(result).toEqual({ ok: false, reason: "timeout" });
+    expect(Date.now() - started).toBeLessThan(3_000);
+  });
+
   test("does not follow redirects", async () => {
     const fetch = (async (_input, init) => {
       expect(init?.redirect).toBe("manual");

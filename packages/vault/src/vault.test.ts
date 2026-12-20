@@ -1,7 +1,7 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import { trace } from "@opentelemetry/api";
 
-import { VaultKeyError, keyFingerprint } from "./encryption.js";
+import { VaultKeyError, deriveWorkspaceKey, encrypt, keyFingerprint } from "./encryption.js";
 import { Vault, createInMemoryVaultStore } from "./vault.js";
 
 const MASTER_KEY_A = "a".repeat(64);
@@ -199,7 +199,7 @@ describe("Vault keyring and rotation", () => {
 
     await vault.setSecret("ws-1", "api-key", "re_abc123");
 
-    expect(await store.get("ws-1", "api-key")).toStartWith(`v2:${await keyFingerprint(MASTER_KEY_B)}:`);
+    expect(await store.get("ws-1", "api-key")).toStartWith(`v3:${await keyFingerprint(MASTER_KEY_B)}:`);
   });
 
   it("reads a secret written under a single master key after the vault switches to a keyring", async () => {
@@ -221,7 +221,7 @@ describe("Vault keyring and rotation", () => {
     const migrated = await after.reencryptSecret("ws-1", "api-key");
 
     expect(migrated).toBe(true);
-    expect(await store.get("ws-1", "api-key")).toStartWith(`v2:${await keyFingerprint(MASTER_KEY_B)}:`);
+    expect(await store.get("ws-1", "api-key")).toStartWith(`v3:${await keyFingerprint(MASTER_KEY_B)}:`);
     expect(await after.getSecret("ws-1", "api-key")).toBe("re_abc123");
   });
 
@@ -243,8 +243,8 @@ describe("Vault keyring and rotation", () => {
     const migrated = await after.reencryptWorkspace("ws-1");
 
     expect(migrated).toBe(2);
-    expect(await store.get("ws-1", "key-a")).toStartWith(`v2:${await keyFingerprint(MASTER_KEY_B)}:`);
-    expect(await store.get("ws-1", "key-b")).toStartWith(`v2:${await keyFingerprint(MASTER_KEY_B)}:`);
+    expect(await store.get("ws-1", "key-a")).toStartWith(`v3:${await keyFingerprint(MASTER_KEY_B)}:`);
+    expect(await store.get("ws-1", "key-b")).toStartWith(`v3:${await keyFingerprint(MASTER_KEY_B)}:`);
   });
 
   it("reports when the active key is missing from the keyring", () => {
@@ -289,3 +289,99 @@ async function deriveLegacyKey(workspaceId: string): Promise<CryptoKey> {
     "decrypt",
   ]);
 }
+
+
+describe("Vault ciphertext binding and rotation safety", () => {
+  it("refuses a ciphertext copied from another key in the same workspace", async () => {
+    const store = createInMemoryVaultStore();
+    const vault = new Vault(store, "a".repeat(64));
+    await vault.setSecret("ws", "alpha", "alpha-secret");
+    await vault.setSecret("ws", "beta", "beta-secret");
+    const alphaCiphertext = await store.get("ws", "alpha");
+    await store.set("ws", "beta", alphaCiphertext!);
+
+    await expect(vault.getSecret("ws", "beta")).rejects.toThrow(/altered|wrong/);
+    expect(await vault.getSecret("ws", "alpha")).toBe("alpha-secret");
+  });
+
+  it("upgrades a legacy v2 record under the active key to the bound format", async () => {
+    const store = createInMemoryVaultStore();
+    const masterKey = "a".repeat(64);
+    const derived = await deriveWorkspaceKey(masterKey, "ws");
+    const ref = await keyFingerprint(masterKey);
+    const legacy = (await encrypt("old-secret", derived, ref)).replace(/^v3:/, "v2:");
+    await store.set("ws", "legacy", legacy);
+
+    const vault = new Vault(store, masterKey);
+    expect(await vault.getSecret("ws", "legacy")).toBe("old-secret");
+    expect(await vault.reencryptSecret("ws", "legacy")).toBe(true);
+    expect(await store.get("ws", "legacy")).toStartWith(`v3:${ref}:`);
+    expect(await vault.getSecret("ws", "legacy")).toBe("old-secret");
+    expect(await vault.reencryptSecret("ws", "legacy")).toBe(false);
+  });
+
+  it("retries rotation when a concurrent write changes the secret", async () => {
+    const base = createInMemoryVaultStore();
+    const keys = { old: "a".repeat(64), next: "b".repeat(64) };
+    const writer = new Vault(base, { activeKeyId: "old", keys });
+    await writer.setSecret("ws", "target", "old-value");
+
+    let paused = false;
+    let releaseGet!: () => void;
+    const wrapper = {
+      ...base,
+      async get(workspaceId: string, key: string) {
+        const value = await base.get(workspaceId, key);
+        if (key === "target" && !paused) {
+          paused = true;
+          await new Promise<void>((resolve) => { releaseGet = resolve; });
+        }
+        return value;
+      },
+      compareAndSet: base.compareAndSet!,
+    };
+    const rotator = new Vault(wrapper, { activeKeyId: "next", keys });
+    const rotation = rotator.reencryptSecret("ws", "target");
+    while (!paused) await new Promise((resolve) => setTimeout(resolve, 0));
+    await writer.setSecret("ws", "target", "new-value-from-user");
+    releaseGet();
+    expect(await rotation).toBe(true);
+
+    const reader = new Vault(base, { activeKeyId: "next", keys });
+    expect(await reader.getSecret("ws", "target")).toBe("new-value-from-user");
+    expect(await base.get("ws", "target")).toStartWith(`v3:${await keyFingerprint(keys.next)}:`);
+  });
+
+  it("throws VAULT_CONFLICT when compare-and-set keeps losing the race", async () => {
+    const base = createInMemoryVaultStore();
+    const keys = { old: "a".repeat(64), next: "b".repeat(64) };
+    const writer = new Vault(base, { activeKeyId: "old", keys });
+    await writer.setSecret("ws", "target", "still-here");
+    const store = { ...base, compareAndSet: async () => false };
+    const rotator = new Vault(store, { activeKeyId: "next", keys });
+
+    await expect(rotator.reencryptSecret("ws", "target")).rejects.toMatchObject({
+      code: "VAULT_CONFLICT",
+    });
+    expect(await writer.getSecret("ws", "target")).toBe("still-here");
+    expect(await base.get("ws", "target")).toStartWith(`v3:${await keyFingerprint(keys.old)}:`);
+  });
+
+  it("falls back to a plain write when a legacy store has no compare-and-set", async () => {
+    const base = createInMemoryVaultStore();
+    const legacy = {
+      get: base.get,
+      set: base.set,
+      delete: base.delete,
+      listMetadata: base.listMetadata,
+    };
+    const keys = { old: "a".repeat(64), next: "b".repeat(64) };
+    const writer = new Vault(legacy, { activeKeyId: "old", keys });
+    await writer.setSecret("ws", "target", "legacy-value");
+    const rotator = new Vault(legacy, { activeKeyId: "next", keys });
+
+    expect(await rotator.reencryptSecret("ws", "target")).toBe(true);
+    expect(await base.get("ws", "target")).toStartWith(`v3:${await keyFingerprint(keys.next)}:`);
+    expect(await rotator.getSecret("ws", "target")).toBe("legacy-value");
+  });
+});
