@@ -46,6 +46,34 @@ describe("key/value vault store", () => {
     expect(await store.listMetadata("ws")).toEqual([]);
   });
 
+  it("compare-and-set replaces only the matching ciphertext", async () => {
+    const { storage } = memoryStorage();
+    const store = createKeyValueVaultStore(storage);
+    expect(await store.compareAndSet!("ws", "api", "v3:abcd1234:old", "v3:abcd1234:new")).toBe(false);
+    await store.set("ws", "api", "v3:abcd1234:old");
+    expect(await store.compareAndSet!("ws", "api", "v3:abcd1234:stale", "v3:abcd1234:new")).toBe(false);
+    expect(await store.get("ws", "api")).toBe("v3:abcd1234:old");
+    expect(await store.compareAndSet!("ws", "api", "v3:abcd1234:old", "v3:abcd1234:new")).toBe(true);
+    expect(await store.get("ws", "api")).toBe("v3:abcd1234:new");
+  });
+
+  it("runs compare-and-set inside storage.transaction when the storage provides one", async () => {
+    const { storage } = memoryStorage();
+    let transactions = 0;
+    const transactional: VaultKeyValueStorage = {
+      ...storage,
+      async transaction<T>(closure: (txn: VaultKeyValueStorage) => Promise<T>): Promise<T> {
+        transactions += 1;
+        return closure(storage);
+      },
+    };
+    const store = createKeyValueVaultStore(transactional);
+    await store.set("ws", "api", "v3:abcd1234:old");
+    expect(await store.compareAndSet!("ws", "api", "v3:abcd1234:old", "v3:abcd1234:new")).toBe(true);
+    expect(transactions).toBe(1);
+    expect(await store.get("ws", "api")).toBe("v3:abcd1234:new");
+  });
+
   it("reads old-shaped records with null timestamps and filters literal prefixes", async () => {
     const { storage, records } = memoryStorage();
     const store = createKeyValueVaultStore(storage);
@@ -116,7 +144,7 @@ describe("key/value vault store", () => {
     await first.setSecret("ws", "api", "secret-before-rotation");
     const raw = JSON.stringify([...records.values()]);
     expect(raw).not.toContain("secret-before-rotation");
-    expect(raw).toContain("v2:");
+    expect(raw).toContain("v3:");
     expect(await first.getSecret("other", "api")).toBeNull();
 
     const rotated = new Vault(store, { activeKeyId: "next", keys: { previous: "a".repeat(64), next: "b".repeat(64) } });

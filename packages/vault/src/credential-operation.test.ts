@@ -133,3 +133,154 @@ it("never repeats a dispatched call after an audit failure", async () => {
   expect(await op.use(request)).toEqual({ ok: false, reason: "uncertain" });
   expect(op.calls).toEqual(["authorize", "read", "authorize", "execute"]);
 });
+
+it("admits once after two authority checks and before the handler, then completes once", async () => {
+  const trace: string[] = [];
+  let debits = 0;
+  const op = fixture({
+    vault: { async getSecret() { trace.push("read"); return secret; } },
+    authorize: () => { trace.push("authorize"); return true; },
+    admission: {
+      admit: (grant) => {
+        trace.push("admit");
+        debits += 1;
+        expect(grant.credentialRef).toBe(request.credentialRef);
+      },
+      complete: (outcome, _grant, reason) => {
+        trace.push("complete:" + outcome);
+        expect(reason).toBeUndefined();
+      },
+    },
+    execute: async () => { trace.push("execute"); return { connected: true }; },
+  });
+  expect(await op.use(request)).toEqual({ ok: true, value: { connected: true } });
+  expect(trace).toEqual(["authorize", "read", "authorize", "admit", "execute", "complete:succeeded"]);
+  expect(debits).toBe(1);
+  expect(op.events.map((event) => event.outcome)).toEqual(["attempt", "ok"]);
+});
+
+it("refuses before dispatch when final admission or receipt storage fails", async () => {
+  let executed = 0;
+  let completed = 0;
+  const op = fixture({
+    admission: {
+      admit: () => { throw new Error(secret); },
+      complete: () => { completed += 1; },
+    },
+    execute: async () => { executed += 1; return { connected: true }; },
+  });
+  expect(await op.use(request)).toEqual({ ok: false, reason: "unavailable" });
+  expect(executed).toBe(0);
+  expect(completed).toBe(0);
+  expect(op.events.map((event) => event.outcome)).toEqual(["attempt", "unavailable"]);
+  expect(JSON.stringify({ result: await op.use(request), events: op.events })).not.toContain(secret);
+});
+
+it("classifies a negative provider outcome as refused while keeping the safe result", async () => {
+  const completed: Array<{ outcome: string; reason?: string }> = [];
+  const op = fixture({
+    admission: {
+      admit: () => undefined,
+      complete: (outcome, _grant, reason) => { completed.push({ outcome, ...(reason ? { reason } : {}) }); },
+    },
+    classify: (value) => (value as { accessible?: boolean }).accessible === true
+      ? { outcome: "succeeded" }
+      : { outcome: "refused", reason: "insufficient_scope" },
+    execute: async () => ({ accessible: false, reason: "insufficient_scope" }),
+  });
+  expect(await op.use(request)).toEqual({
+    ok: true,
+    value: { accessible: false, reason: "insufficient_scope" },
+  });
+  expect(completed).toEqual([{ outcome: "refused", reason: "insufficient_scope" }]);
+  expect(op.events.map((event) => event.outcome)).toEqual(["attempt", "ok"]);
+});
+
+it("completes uncertain exactly once when the handler throws after admission", async () => {
+  const completed: string[] = [];
+  let executed = 0;
+  const op = fixture({
+    admission: {
+      admit: () => undefined,
+      complete: (outcome) => { completed.push(outcome); },
+    },
+    execute: async () => { executed += 1; throw new Error(secret); },
+  });
+  expect(await op.use(request)).toEqual({ ok: false, reason: "uncertain" });
+  expect(executed).toBe(1);
+  expect(completed).toEqual(["uncertain"]);
+  expect(op.events.map((event) => event.outcome)).toEqual(["attempt", "uncertain"]);
+  expect(JSON.stringify(op.events)).not.toContain(secret);
+});
+
+it("returns uncertain without retry when the terminal attempt write fails", async () => {
+  const completed: string[] = [];
+  let executes = 0;
+  const op = fixture({
+    admission: {
+      admit: () => undefined,
+      complete: (outcome) => { completed.push(outcome); throw new Error("receipt write failed"); },
+    },
+    execute: async () => { executes += 1; return { connected: true }; },
+  });
+  expect(await op.use(request)).toEqual({ ok: false, reason: "uncertain" });
+  expect(executes).toBe(1);
+  expect(completed).toEqual(["succeeded"]);
+  expect(op.events.map((event) => event.outcome)).toEqual(["attempt", "uncertain"]);
+});
+
+it("does not complete twice when audit fails after a durable completion", async () => {
+  const completed: string[] = [];
+  const op = fixture({
+    admission: {
+      admit: () => undefined,
+      complete: (outcome) => { completed.push(outcome); },
+    },
+    audit: (event) => { if (event.outcome !== "attempt") fail(); },
+  });
+  expect(await op.use(request)).toEqual({ ok: false, reason: "uncertain" });
+  expect(completed).toEqual(["succeeded"]);
+  expect(op.calls).toEqual(["authorize", "read", "authorize", "execute"]);
+});
+
+it("marks an invalid classification uncertain and never returns a raw secret", async () => {
+  const completed: Array<{ outcome: string; reason?: string }> = [];
+  const op = fixture({
+    admission: {
+      admit: () => undefined,
+      complete: (outcome, _grant, reason) => { completed.push({ outcome, ...(reason ? { reason } : {}) }); },
+    },
+    classify: () => { throw new Error(secret); },
+    execute: async () => ({ connected: true }),
+  });
+  expect(await op.use(request)).toEqual({ ok: false, reason: "uncertain" });
+  expect(completed).toEqual([{ outcome: "uncertain", reason: "classification_failed" }]);
+  expect(op.events.map((event) => event.outcome)).toEqual(["attempt", "uncertain"]);
+});
+
+it("returns the existing status on a replayed operation ID without invoking the handler", async () => {
+  let executed = 0;
+  let completed = 0;
+  let admitted = 0;
+  const op = fixture({
+    admission: {
+      admit: () => {
+        admitted += 1;
+        return { kind: "replay", result: { ok: true, value: { accessible: true } } };
+      },
+      complete: () => { completed += 1; },
+    },
+    execute: async () => { executed += 1; return { connected: true }; },
+  });
+  expect(await op.use(request)).toEqual({ ok: true, value: { accessible: true } });
+  expect(admitted).toBe(1);
+  expect(executed).toBe(0);
+  expect(completed).toBe(0);
+  expect(op.events.map((event) => event.outcome)).toEqual(["attempt"]);
+});
+
+it("rejects malformed admission hooks at construction", () => {
+  expect(() => fixture({ admission: null as never })).toThrow(TypeError);
+  expect(() => fixture({ admission: { admit: () => true } as never })).toThrow(TypeError);
+  expect(() => fixture({ classify: "yes" as never })).toThrow(TypeError);
+});

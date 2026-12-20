@@ -1,13 +1,15 @@
 import { SpanStatusCode, trace, type Span } from "@opentelemetry/api";
 
-import { VaultKeyError } from "./errors.js";
+import { VaultError, VaultKeyError } from "./errors.js";
 import {
+  CIPHERTEXT_VERSION,
   decrypt,
   deriveWorkspaceKey,
   encrypt,
   keyFingerprint,
   parseCiphertext,
   parseMasterKey,
+  secretAssociatedData,
 } from "./encryption.js";
 
 export interface VaultEntry {
@@ -46,6 +48,17 @@ export interface VaultStore {
     workspaceId: string,
     options?: { prefix?: string },
   ): Promise<SecretMetadata[]>;
+  /**
+   * Atomically replace `expected` with `value`. Returns true only when the
+   * stored ciphertext still equalled `expected`. Rotation uses this so a
+   * concurrent credential update cannot be overwritten by an older plaintext.
+   */
+  compareAndSet?(
+    workspaceId: string,
+    key: string,
+    expected: string,
+    value: string,
+  ): Promise<boolean>;
 }
 
 /**
@@ -159,7 +172,11 @@ export class Vault implements SecretStore, SecretLister {
     const stored = await this.store.get(workspaceId, key);
     if (!stored) return null;
     const { keyRef } = parseCiphertext(stored);
-    return decrypt(stored, await this.workspaceKey(workspaceId, keyRef));
+    return decrypt(
+      stored,
+      await this.workspaceKey(workspaceId, keyRef),
+      secretAssociatedData(workspaceId, key),
+    );
   }
 
   async setSecret(workspaceId: string, key: string, value: string): Promise<void> {
@@ -169,6 +186,7 @@ export class Vault implements SecretStore, SecretLister {
       value,
       await this.workspaceKey(workspaceId, activeRef),
       activeRef,
+      secretAssociatedData(workspaceId, key),
     );
     await this.store.set(workspaceId, key, encrypted);
   }
@@ -190,21 +208,41 @@ export class Vault implements SecretStore, SecretLister {
   /**
    * Re-encrypts one secret under the active master key.
    *
-   * Returns false when the secret is missing or already under the active key.
+   * Returns false when the secret is missing or already current under the
+   * active key. Legacy v2 records are upgraded to the bound v3 format even
+   * when they already name the active key. When the store supports
+   * compare-and-set, a concurrent write wins and rotation retries against the
+   * new value instead of overwriting it.
    */
   async reencryptSecret(workspaceId: string, key: string): Promise<boolean> {
-    const stored = await this.store.get(workspaceId, key);
-    if (!stored) return false;
-    const { keyRef } = parseCiphertext(stored);
     const activeRef = await this.refFor(this.keyring.activeKeyId);
-    if (keyRef === activeRef) return false;
-    const plaintext = await decrypt(stored, await this.workspaceKey(workspaceId, keyRef));
-    await this.store.set(
-      workspaceId,
-      key,
-      await encrypt(plaintext, await this.workspaceKey(workspaceId, activeRef), activeRef),
+    const MAX_ATTEMPTS = 8;
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      const stored = await this.store.get(workspaceId, key);
+      if (!stored) return false;
+      const { keyRef, version } = parseCiphertext(stored);
+      if (keyRef === activeRef && version === CIPHERTEXT_VERSION) return false;
+      const plaintext = await decrypt(
+        stored,
+        await this.workspaceKey(workspaceId, keyRef),
+        secretAssociatedData(workspaceId, key),
+      );
+      const next = await encrypt(
+        plaintext,
+        await this.workspaceKey(workspaceId, activeRef),
+        activeRef,
+        secretAssociatedData(workspaceId, key),
+      );
+      if (!this.store.compareAndSet) {
+        await this.store.set(workspaceId, key, next);
+        return true;
+      }
+      if (await this.store.compareAndSet(workspaceId, key, stored, next)) return true;
+    }
+    throw new VaultError(
+      `Secret "${key}" kept changing while it was being re-encrypted. Retry the rotation.`,
+      "VAULT_CONFLICT",
     );
-    return true;
   }
 
   /** Re-encrypts every secret held for a workspace. Returns how many changed. */
@@ -335,6 +373,19 @@ export function createInMemoryVaultStore(): VaultStore {
     delete(workspaceId, key) {
       return operation(async () => {
         store.get(workspaceId)?.delete(key);
+      });
+    },
+    compareAndSet(workspaceId, key, expected, next) {
+      return operation(async () => {
+        const secrets = store.get(workspaceId);
+        const existing = secrets?.get(key);
+        if (!secrets || !existing || existing.value !== expected) return false;
+        secrets.set(key, {
+          ...existing,
+          value: next,
+          updatedAt: new Date().toISOString(),
+        });
+        return true;
       });
     },
     listMetadata(workspaceId, options) {

@@ -19,3 +19,11 @@ export type {
 } from "./types.js";
 export { githubAccountLogin, inspectGitHubRepository } from "./github.js";
 export type { GitHubAccountLoginResult, GitHubRepositoryInspection } from "./github.js";
+export { createOAuth2TokenProvider, requestOAuth2AccessToken, TRUSTED_OAUTH2_TOKEN_HOSTS } from "./oauth.js";
+export type {
+  OAuth2FailureReason,
+  OAuth2TokenOptions,
+  OAuth2TokenProvider,
+  OAuth2TokenProviderOptions,
+  OAuth2TokenResult,
+} from "./oauth.js";

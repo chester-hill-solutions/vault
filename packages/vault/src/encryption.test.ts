@@ -6,6 +6,7 @@ import {
   deriveWorkspaceKey,
   encrypt,
   keyFingerprint,
+  secretAssociatedData,
 } from "./encryption.js";
 
 const MASTER_KEY_A = "a".repeat(64);
@@ -87,7 +88,7 @@ describe("ciphertext format", () => {
 
     const cipher = await encrypt("top-secret", key, "k1");
 
-    expect(cipher.startsWith("v2:k1:")).toBe(true);
+    expect(cipher.startsWith("v3:k1:")).toBe(true);
   });
 
   it("round-trips a tagged ciphertext", async () => {
@@ -101,7 +102,7 @@ describe("ciphertext format", () => {
     const key = await deriveWorkspaceKey(MASTER_KEY_A, "ws-1");
     const cipher = await encrypt("top-secret", key, "k1");
 
-    const payload = cipher.slice("v2:k1:".length);
+    const payload = cipher.slice("v3:k1:".length);
     const binary = atob(payload);
 
     expect(binary.length).toBeGreaterThan(12);
@@ -118,7 +119,7 @@ describe("ciphertext format", () => {
     const key = await deriveWorkspaceKey(MASTER_KEY_A, "ws-1");
     const cipher = await encrypt("top-secret", key, "k1");
 
-    await expect(decrypt(cipher.replace("v2:", "v9:"), key)).rejects.toThrow(/unsupported/i);
+    await expect(decrypt(cipher.replace("v3:", "v9:"), key)).rejects.toThrow(/unsupported/i);
   });
 
   it("reports a wrong master key as a key error", async () => {
@@ -132,7 +133,26 @@ describe("ciphertext format", () => {
   it("reports a corrupted payload as a key error", async () => {
     const key = await deriveWorkspaceKey(MASTER_KEY_A, "ws-1");
 
-    await expect(decrypt("v2:k1:!!!not-base64!!!", key)).rejects.toThrow(VaultKeyError);
+    await expect(decrypt("v3:k1:!!!not-base64!!!", key)).rejects.toThrow(VaultKeyError);
+  });
+
+  it("still decrypts a v2 record written without associated data", async () => {
+    const key = await deriveWorkspaceKey(MASTER_KEY_A, "ws-1");
+    const v3 = await encrypt("top-secret", key, "k1");
+    const v2 = v3.replace(/^v3:/, "v2:");
+
+    expect(await decrypt(v2, key)).toBe("top-secret");
+    // Callers may pass the binding unconditionally: v2 records never used it.
+    expect(await decrypt(v2, key, secretAssociatedData("ws-1", "k1"))).toBe("top-secret");
+  });
+
+  it("binds associated data so a ciphertext cannot be moved to another context", async () => {
+    const key = await deriveWorkspaceKey(MASTER_KEY_A, "ws-1");
+    const cipher = await encrypt("top-secret", key, "k1", secretAssociatedData("ws-1", "alpha"));
+
+    expect(await decrypt(cipher, key, secretAssociatedData("ws-1", "alpha"))).toBe("top-secret");
+    await expect(decrypt(cipher, key, secretAssociatedData("ws-1", "beta"))).rejects.toThrow(VaultKeyError);
+    await expect(decrypt(cipher, key)).rejects.toThrow(VaultKeyError);
   });
 });
 

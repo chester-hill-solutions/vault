@@ -39,7 +39,7 @@ it("bundles and encrypts in a Worker-like runtime without process or persistence
         const result = await context.exercise();
         assert.equal(result.value, 'worker-secret');
         assert(!result.raw.includes('worker-secret'));
-        assert(result.raw.includes('v2:'));
+        assert(result.raw.includes('v3:'));
       `, output,
     ]);
     expect(new TextDecoder().decode(execution.stderr)).not.toContain("Driver-free core contains an external import");

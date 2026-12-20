@@ -125,6 +125,21 @@ export function createD1VaultStore(db: D1DatabaseLike): VaultStore {
       });
     },
 
+    compareAndSet(workspaceId, key, expected, value) {
+      return operation(async () => {
+        const now = new Date().toISOString();
+        const result = await db
+          .prepare(
+            `UPDATE "vault_secret"
+               SET "encrypted_value" = ?, "updated_at" = ?
+             WHERE "workspace_id" = ? AND "key" = ? AND "encrypted_value" = ?`,
+          )
+          .bind(value, now, workspaceId, key, expected)
+          .run();
+        return result.meta.changes > 0;
+      });
+    },
+
     listMetadata(workspaceId, options) {
       return operation(async () => {
         const statement =

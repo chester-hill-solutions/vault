@@ -8,6 +8,12 @@ export interface VaultKeyValueStorage {
   put(key: string, value: unknown): Promise<void>;
   delete(key: string): Promise<boolean>;
   list<T>(options: { prefix: string }): Promise<Map<string, T>>;
+  /**
+   * Optional atomic unit, matching Durable Object storage. When present,
+   * rotation reads and replaces a record inside one transaction so a
+   * concurrent write cannot be lost.
+   */
+  transaction?<T>(closure: (txn: VaultKeyValueStorage) => Promise<T>): Promise<T>;
 }
 
 interface StoredSecret {
@@ -54,6 +60,25 @@ export function createKeyValueVaultStore(
     },
     delete(workspaceId, key) {
       return operation(async () => { await storage.delete(recordKey(workspaceId, key)); });
+    },
+    compareAndSet(workspaceId, key, expected, value) {
+      return operation(async () => {
+        const name = recordKey(workspaceId, key);
+        const replace = async (view: VaultKeyValueStorage): Promise<boolean> => {
+          const existing = await view.get<StoredSecret>(name);
+          if (!existing || existing.encryptedValue !== expected) return false;
+          await view.put(name, {
+            ...existing,
+            key,
+            encryptedValue: value,
+            updatedAt: new Date().toISOString(),
+          } satisfies StoredSecret);
+          return true;
+        };
+        return typeof storage.transaction === "function"
+          ? storage.transaction(replace)
+          : replace(storage);
+      });
     },
     listMetadata(workspaceId, options) {
       return operation(async () => {

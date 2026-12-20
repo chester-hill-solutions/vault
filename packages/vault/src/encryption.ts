@@ -14,7 +14,9 @@ const MASTER_KEY_PATTERN = /^[0-9a-fA-F]{64}$/;
 const KEY_REF_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 
 /** Current ciphertext format version. Bump when the derivation or framing changes. */
-export const CIPHERTEXT_VERSION = "v2";
+export const CIPHERTEXT_VERSION = "v3";
+/** Versions still readable. v2 records were written before key binding was added. */
+const READABLE_VERSIONS = new Set(["v2", CIPHERTEXT_VERSION]);
 
 /**
  * Parses a master key from hex into raw bytes.
@@ -127,9 +129,9 @@ export function parseCiphertext(value: string): ParsedCiphertext {
     );
   }
   const version = `v${match[1]}`;
-  if (version !== CIPHERTEXT_VERSION) {
+  if (!READABLE_VERSIONS.has(version)) {
     throw new VaultFormatError(
-      `Unsupported secret format ${version}; this vault reads ${CIPHERTEXT_VERSION} only.`,
+      `Unsupported secret format ${version}; this vault reads ${[...READABLE_VERSIONS].join(" and ")}.`,
     );
   }
   const rest = value.slice(match[0].length);
@@ -142,11 +144,29 @@ export function parseCiphertext(value: string): ParsedCiphertext {
   return { version, keyRef, payload };
 }
 
-/** Encrypts a plaintext into a tagged `v2:<keyRef>:<base64>` ciphertext. */
+/**
+ * The associated data binding a ciphertext to one workspace and key name.
+ *
+ * AES-GCM authenticates this value alongside the payload, so copying a
+ * ciphertext from one key to another in the same workspace fails decryption
+ * instead of silently substituting one credential for another.
+ */
+export function secretAssociatedData(workspaceId: string, key: string): string {
+  return JSON.stringify(["chester-hill-solutions/vault/secret", workspaceId, key]);
+}
+
+/**
+ * Encrypts a plaintext into a tagged `v3:<keyRef>:<base64>` ciphertext.
+ *
+ * Pass `associatedData` (see {@link secretAssociatedData}) to bind the
+ * ciphertext to its workspace and key name. Callers that omit it keep the
+ * legacy unbound behaviour for data outside the per-secret vault layout.
+ */
 export async function encrypt(
   plaintext: string,
   key: CryptoKey,
   keyRef: string,
+  associatedData?: string,
 ): Promise<string> {
   if (!KEY_REF_PATTERN.test(keyRef)) {
     throw new VaultKeyError(
@@ -155,7 +175,13 @@ export async function encrypt(
   }
   const iv = crypto.getRandomValues(new Uint8Array(IV_LENGTH));
   const encrypted = await crypto.subtle.encrypt(
-    { name: ALGORITHM, iv },
+    {
+      name: ALGORITHM,
+      iv,
+      ...(associatedData === undefined
+        ? {}
+        : { additionalData: new TextEncoder().encode(associatedData) }),
+    },
     key,
     new TextEncoder().encode(plaintext),
   );
@@ -165,14 +191,36 @@ export async function encrypt(
   return `${CIPHERTEXT_VERSION}:${keyRef}:${toBase64(combined)}`;
 }
 
-/** Decrypts a `v2:<keyId>:<base64>` ciphertext with the key for that key id. */
-export async function decrypt(ciphertext: string, key: CryptoKey): Promise<string> {
-  const { payload } = parseCiphertext(ciphertext);
+/**
+ * Decrypts a tagged ciphertext with the key for its key reference.
+ *
+ * v2 records carried no associated data; v3 records do. Pass the same
+ * `associatedData` that was used to encrypt a v3 record. The value is ignored
+ * for v2 so callers can pass the binding unconditionally while legacy records
+ * are still being read.
+ */
+export async function decrypt(
+  ciphertext: string,
+  key: CryptoKey,
+  associatedData?: string,
+): Promise<string> {
+  const { version, payload } = parseCiphertext(ciphertext);
+  const binding = version === "v2" ? undefined : associatedData;
   const combined = fromBase64(payload);
   const iv = combined.subarray(0, IV_LENGTH);
   const data = combined.subarray(IV_LENGTH);
   try {
-    const decrypted = await crypto.subtle.decrypt({ name: ALGORITHM, iv }, key, data);
+    const decrypted = await crypto.subtle.decrypt(
+      {
+        name: ALGORITHM,
+        iv,
+        ...(binding === undefined
+          ? {}
+          : { additionalData: new TextEncoder().encode(binding) }),
+      },
+      key,
+      data,
+    );
     return new TextDecoder().decode(decrypted);
   } catch {
     throw new VaultKeyError(

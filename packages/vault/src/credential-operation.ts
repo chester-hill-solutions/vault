@@ -33,6 +33,39 @@ export interface CredentialOperationAudit {
   readonly outcome: "attempt" | "ok" | Failure;
 }
 
+export type CredentialOperationOutcome = "succeeded" | "refused" | "uncertain";
+
+export type CredentialOperationAdmissionDecision<T> =
+  | undefined
+  | void
+  | { readonly kind: "replay"; readonly result: CredentialOperationResult<T> };
+
+export interface CredentialOperationAdmission<T = unknown> {
+  /**
+   * Final admission point inside the trusted path, after the read and final
+   * authority check and before the handler runs. Must durably debit, dedupe
+   * and append the admission, or throw to refuse before dispatch. Returning a
+   * replay decision returns the existing status without invoking the handler.
+   */
+  admit(
+    grant: CredentialOperationGrant,
+  ): CredentialOperationAdmissionDecision<T> | Promise<CredentialOperationAdmissionDecision<T>>;
+  /**
+   * Record the terminal attempt outcome. Throwing means the outcome write is
+   * missing: the operation returns uncertain and never refunds or retries.
+   */
+  complete(
+    outcome: CredentialOperationOutcome,
+    grant: CredentialOperationGrant,
+    reason?: string,
+  ): void | Promise<void>;
+}
+
+export interface CredentialOperationClassification {
+  readonly outcome: "succeeded" | "refused";
+  readonly reason?: string;
+}
+
 export interface CredentialOperationOptions<T> {
   vault: SecretReader;
   grant: CredentialOperationGrant;
@@ -41,6 +74,13 @@ export interface CredentialOperationOptions<T> {
   audit(event: CredentialOperationAudit): void | Promise<void>;
   /** Trusted fixed operation. Project a safe result before returning. */
   execute(secret: string): Promise<T>;
+  /**
+   * Optional delegated admission. Legacy callers omit it and keep the
+   * existing side-effect-free authorization behaviour.
+   */
+  admission?: CredentialOperationAdmission<T>;
+  /** Map a handler result to a terminal attempt outcome; defaults succeeded. */
+  classify?(value: T): CredentialOperationClassification;
 }
 
 const fields = [
@@ -73,10 +113,20 @@ function matches(request: CredentialOperationRequest, grant: CredentialOperation
  */
 export function createCredentialOperation<T>(options: CredentialOperationOptions<T>) {
   const grant = snapshot(options.grant);
-  const { authorize, audit, execute } = options;
+  const { authorize, audit, execute, admission, classify } = options;
   const read = options.vault.getSecret.bind(options.vault);
   if (typeof authorize !== "function" || typeof audit !== "function" || typeof execute !== "function") {
     throw new TypeError("Missing credential operation handler.");
+  }
+  if (
+    admission !== undefined &&
+    (typeof admission !== "object" || admission === null ||
+      typeof admission.admit !== "function" || typeof admission.complete !== "function")
+  ) {
+    throw new TypeError("Invalid credential operation admission.");
+  }
+  if (classify !== undefined && typeof classify !== "function") {
+    throw new TypeError("Invalid credential operation classification.");
   }
 
   function record(outcome: CredentialOperationAudit["outcome"]) {
@@ -95,6 +145,8 @@ export function createCredentialOperation<T>(options: CredentialOperationOptions
 
   async function use(request: CredentialOperationRequest): Promise<CredentialOperationResult<T>> {
     let attempted = false;
+    let admitted = false;
+    let completed = false;
     try {
       if (!matches(request, grant) || Date.now() >= grant.expiresAt) return refuse("denied");
       await record("attempt");
@@ -102,14 +154,70 @@ export function createCredentialOperation<T>(options: CredentialOperationOptions
       const secret = await read(grant.workspaceId, grant.credentialRef);
       if (typeof secret !== "string" || !secret) return refuse("unavailable");
 
-      // No awaits between the final authority decision and invoking the handler.
       if ((await authorize(grant)) !== true || Date.now() >= grant.expiresAt) return refuse("denied");
+      if (admission) {
+        let decision: CredentialOperationAdmissionDecision<T>;
+        try {
+          decision = await admission.admit(grant);
+        } catch {
+          // Admission or receipt storage is unavailable: fail closed before dispatch.
+          return refuse("unavailable");
+        }
+        if (decision && typeof decision === "object" && decision.kind === "replay") {
+          return decision.result;
+        }
+        admitted = true;
+      }
+      // No awaits between the final admission point and invoking the handler.
       attempted = true;
       const value = await execute(secret);
-      if (Object.is(value, secret)) return refuse("uncertain");
+      if (Object.is(value, secret)) {
+        if (admission) {
+          try {
+            await admission.complete("uncertain", grant);
+            completed = true;
+          } catch {
+            // The admitted attempt remains visibly unresolved.
+          }
+        }
+        return refuse("uncertain");
+      }
+      if (admission) {
+        let outcome: CredentialOperationOutcome = "uncertain";
+        let reason: string | undefined;
+        try {
+          const classified = classify ? classify(value) : { outcome: "succeeded" as const };
+          if (classified.outcome === "succeeded" && classified.reason === undefined) {
+            outcome = "succeeded";
+          } else if (classified.outcome === "refused") {
+            outcome = "refused";
+            reason = classified.reason;
+          } else {
+            throw new TypeError("Invalid credential operation classification.");
+          }
+        } catch {
+          outcome = "uncertain";
+          reason = "classification_failed";
+        }
+        try {
+          await admission.complete(outcome, grant, reason);
+          completed = true;
+        } catch {
+          // Missing terminal write: the admission stays unresolved; never retry.
+          return refuse("uncertain");
+        }
+        if (outcome === "uncertain") return refuse("uncertain");
+      }
       await record("ok");
       return { ok: true, value };
     } catch {
+      if (admitted && admission && !completed) {
+        try {
+          await admission.complete("uncertain", grant);
+        } catch {
+          // The admitted attempt remains visibly unresolved.
+        }
+      }
       return refuse(attempted ? "uncertain" : "unavailable");
     }
   }

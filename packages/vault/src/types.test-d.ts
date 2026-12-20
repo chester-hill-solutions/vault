@@ -13,15 +13,78 @@ import { Vault, createInMemoryVaultStore } from "./vault.js";
 import { createVault, type ScopedVault, type VaultSecretMetadata } from "./create-vault.js";
 import { createPostgresVaultStore } from "./postgres-store.js";
 import { createD1VaultStore, type D1DatabaseLike } from "./d1-store.js";
-import { keyFingerprint } from "./encryption.js";
+import {
+  CIPHERTEXT_VERSION,
+  decrypt,
+  encrypt,
+  keyFingerprint,
+  secretAssociatedData,
+  type ParsedCiphertext,
+} from "./encryption.js";
+import {
+  createSecretConcealer,
+  type SecretConcealer,
+  type SecretConcealerOptions,
+} from "./redact.js";
 import {
   createKeyValueVaultStore,
   type VaultKeyValueStorage,
   createCredentialOperation,
+  createCredentialOperation as createOperationFromRoot,
+  type CredentialOperationAdmission,
+  type CredentialOperationAdmissionDecision,
+  type CredentialOperationClassification,
   type CredentialOperationGrant,
   type CredentialOperationRequest,
   type CredentialOperationResult,
+  type CredentialOperationOutcome,
 } from "./core.js";
+import {
+  PILOT_LEASE_TTL_MS,
+  PILOT_MAX_USES,
+  PILOT_PENDING_TTL_MS,
+  DELEGATION_DEDUPE_WINDOW_MS,
+  DELEGATION_RETENTION_MS,
+  createDelegationRequest,
+  approveDelegation,
+  denyDelegation,
+  cancelDelegation,
+  expireDelegationRequest,
+  effectiveRequestState,
+  effectiveLeaseState,
+  releaseDelegationLease,
+  admitDelegationLease,
+  finishDelegationAttempt,
+  checkDelegationCurrent,
+  sameDelegationBinding,
+  type DelegationAttempt,
+  type DelegationAttemptState,
+  type DelegationBinding,
+  type DelegationCurrent,
+  type DelegationIdentity,
+  type DelegationLease,
+  type DelegationLeaseState,
+  type DelegationRefusal,
+  type DelegationRequest,
+  type DelegationRequestState,
+  type DelegationResult,
+} from "./delegation.js";
+import {
+  createDelegationLedger,
+  createMemoryDelegationStore,
+  type AdmitDelegationInput,
+  type AdmissionOutcome,
+  type DecideDelegationInput,
+  type DelegationLedger,
+  type DelegationSnapshot,
+  type DelegationStatus,
+  type DelegationStorePort,
+  type DelegationStoreTransaction,
+  type DelegationStoreView,
+  type FinishDelegationInput,
+  type IssueDelegationInput,
+  type MemoryDelegationStore,
+} from "./delegation-store.js";
 
 declare const _db: PgDatabase<any>;
 
@@ -182,3 +245,148 @@ _inspect(_request, (value: string) => value);
 // @ts-expect-error A key name alone cannot authorize a use.
 _inspect({ credentialRef: "provider:key" });
 void _inspection;
+
+// Delegated admission hook types are backward compatible with legacy calls.
+const _outcome: CredentialOperationOutcome = "uncertain";
+const _classification: CredentialOperationClassification = { outcome: "refused", reason: "insufficient_scope" };
+const _admission: CredentialOperationAdmission<{ accessible: boolean }> = {
+  admit: async (): Promise<CredentialOperationAdmissionDecision<{ accessible: boolean }>> => undefined,
+  complete: async (_outcome, _grant, _reason) => undefined,
+};
+const _delegated = createOperationFromRoot<{ accessible: boolean }>({
+  vault,
+  grant: _grant,
+  authorize: () => true,
+  audit: () => undefined,
+  execute: async () => ({ accessible: true }),
+  classify: (value) => value.accessible ? { outcome: "succeeded" } : _classification,
+  admission: _admission,
+});
+void _outcome;
+void _delegated;
+
+// Bound ciphertext helpers accept optional associated data and typed versions.
+declare const cryptoKey: CryptoKey;
+const _bound: Promise<string> = encrypt("plain", cryptoKey, "k1", secretAssociatedData("ws", "k1"));
+const _decrypted: Promise<string> = decrypt("v3:k1:AAAA", cryptoKey, secretAssociatedData("ws", "k1"));
+const _version: string = CIPHERTEXT_VERSION;
+declare const parsed: ParsedCiphertext;
+const _parsedVersion: string = parsed.version;
+void _bound;
+void _decrypted;
+void _version;
+void _parsedVersion;
+
+// Compare-and-set is an optional store capability.
+type CompareAndSet = NonNullable<VaultStore["compareAndSet"]>;
+declare const compareAndSet: CompareAndSet;
+const _cas: Promise<boolean> = compareAndSet("ws", "k", "old", "new");
+void _cas;
+declare const kvStorage: VaultKeyValueStorage;
+const _kvTransaction = kvStorage.transaction;
+if (_kvTransaction) {
+  const _txn: Promise<boolean> = _kvTransaction(async (txn) => {
+    const _value: string | null = (await txn.get<{ encryptedValue: string }>("k"))?.encryptedValue ?? null;
+    return _value === null ? false : _value.length > 0;
+  });
+  void _txn;
+}
+
+// Streamed secret concealer contract.
+const _concealerOptions: SecretConcealerOptions = {
+  secrets: ["short"],
+  replacement: "[redacted]",
+  encoded: true,
+  minLength: 3,
+  patterns: false,
+};
+const _concealer: SecretConcealer = createSecretConcealer(_concealerOptions);
+const _redacted: string = _concealer.redact("text");
+const _pushed: string = _concealer.push("te");
+const _flushed: string = _concealer.flush();
+void _redacted;
+void _pushed;
+void _flushed;
+
+// Delegation state machine, ledger and fixture types.
+const _constants: number[] = [
+  PILOT_PENDING_TTL_MS,
+  PILOT_LEASE_TTL_MS,
+  PILOT_MAX_USES,
+  DELEGATION_RETENTION_MS,
+  DELEGATION_DEDUPE_WINDOW_MS,
+];
+void _constants;
+declare const delegationBinding: DelegationBinding;
+declare const delegationIdentity: DelegationIdentity;
+declare const delegationCurrent: DelegationCurrent;
+const _delegationRequest: DelegationRequest = createDelegationRequest({
+  id: "req-1",
+  binding: delegationBinding,
+  now: 1,
+});
+const _approval: DelegationResult<{ request: DelegationRequest; lease: DelegationLease }> =
+  approveDelegation({ request: _delegationRequest, approverId: "owner", leaseId: "lease", now: 1, current: delegationCurrent });
+const _denial: DelegationResult<{ request: DelegationRequest }> =
+  denyDelegation({ request: _delegationRequest, approverId: "owner", now: 1 });
+const _cancel: DelegationResult<{ request: DelegationRequest }> =
+  cancelDelegation({ request: _delegationRequest, now: 1 });
+const _expired: DelegationRequest = expireDelegationRequest(_delegationRequest, 2);
+const _requestState: DelegationRequestState = effectiveRequestState(_delegationRequest, 2);
+declare const delegationLease: DelegationLease;
+const _leaseState: DelegationLeaseState = effectiveLeaseState(delegationLease, 2);
+const _released: DelegationResult<{ lease: DelegationLease }> =
+  releaseDelegationLease({ lease: delegationLease, now: 1 });
+const _admitted: DelegationResult<{ lease: DelegationLease; attempt: DelegationAttempt }> =
+  admitDelegationLease({
+    request: _delegationRequest,
+    lease: delegationLease,
+    attemptId: "att-1",
+    operationId: "op-1",
+    now: 1,
+    current: delegationCurrent,
+  });
+declare const delegationAttempt: DelegationAttempt;
+const _finished: DelegationResult<{ attempt: DelegationAttempt }> =
+  finishDelegationAttempt({ attempt: delegationAttempt, state: "succeeded", at: 2 });
+const _refusal: DelegationRefusal | null = checkDelegationCurrent(delegationBinding, delegationCurrent, 1);
+const _same: boolean = sameDelegationBinding(delegationBinding, delegationBinding);
+const _attemptState: DelegationAttemptState = "admitted";
+void _approval; void _denial; void _cancel; void _expired; void _requestState;
+void _leaseState; void _released; void _admitted; void _finished; void _refusal;
+void _same; void _attemptState; void delegationIdentity;
+
+declare const delegationPort: DelegationStorePort;
+const _ledger: DelegationLedger = createDelegationLedger(delegationPort);
+const _fixture: MemoryDelegationStore = createMemoryDelegationStore();
+const _snapshot: DelegationSnapshot = _fixture.snapshot();
+const _reopened: MemoryDelegationStore = _fixture.reopen();
+const _issueInput: IssueDelegationInput = { id: "req-1", binding: delegationBinding, now: 1 };
+const _decideInput: DecideDelegationInput = {
+  requestId: "req-1", approverId: "owner", decision: "approve",
+  leaseId: "lease-1", now: 1, current: delegationCurrent,
+};
+const _admitInput: AdmitDelegationInput = {
+  requestId: "req-1", operationId: "op-1", attemptId: "att-1",
+  now: 1, current: delegationCurrent,
+};
+const _finishInput: FinishDelegationInput = {
+  requestId: "req-1", attemptId: "att-1", state: "uncertain", now: 2, reason: "timeout",
+};
+const _issued: Promise<DelegationResult<DelegationRequest>> = _ledger.issue(_issueInput);
+const _decided: Promise<DelegationResult<{ request: DelegationRequest; lease?: DelegationLease }>> =
+  _ledger.decide(_decideInput);
+const _admissionOutcome: Promise<AdmissionOutcome> = _ledger.admit(_admitInput);
+const _finishedLedger: Promise<DelegationResult<DelegationAttempt>> = _ledger.finish(_finishInput);
+const _status: Promise<DelegationStatus | undefined> = _ledger.status("req-1", 1);
+const _history: Promise<DelegationStatus[]> = _ledger.history(1);
+declare const view: DelegationStoreView;
+declare const txn: DelegationStoreTransaction;
+void _ledger; void _snapshot; void _reopened; void _issued; void _decided;
+void _admissionOutcome; void _finishedLedger; void _status; void _history; void view; void txn;
+
+declare const _fixtureForTransaction: MemoryDelegationStore;
+void _fixtureForTransaction;
+// @ts-expect-error Admission inputs require a Decision current identity.
+const _badAdmit: AdmitDelegationInput = { requestId: "r", operationId: "o", attemptId: "a", now: 1 };
+void _badAdmit;
