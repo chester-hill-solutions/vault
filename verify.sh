@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-base=https://raw.githubusercontent.com/chester-hill-solutions/cf-opencode/75d2f81e8458db0871c42ee4554e26510b5d8294/tools/vendor
+base=https://raw.githubusercontent.com/chester-hill-solutions/cf-opencode/295424a95529676e3f0b54922541d5687dea7331/tools/vendor
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -15,5 +15,5 @@ compare() {
   echo "$name $2: identical dist"
 }
 
-compare credential-catalog 0.4.0 4d5be97909c7f9a876da12e0aaddb7ee2f2fa7878564e3bf5220df8db14a7962
-compare vault 0.9.0 17c45e1e27990a3086299e040b48075296400cc2f8a97b444ed638419842e928
+compare credential-catalog 0.5.1 f57889e29e79106dcb22970453e70e04c5751dd343fa3e3a61a07b2b401e2b10
+compare vault 0.10.1 9be8583f81e13f0eb4836bc432f10d2c9a8469213527e981f6698c389d178438

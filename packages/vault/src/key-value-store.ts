@@ -28,12 +28,36 @@ interface StoredSecret {
 export function createKeyValueVaultStore(
   storage: VaultKeyValueStorage,
   prefix = "vault:",
+  // Only for views already inside a transaction or an exclusive writer.
+  access?: "serialized",
 ): VaultStore {
   const recordKey = (workspaceId: string, key: string) => JSON.stringify([prefix, workspaceId, key]);
   const workspacePrefix = (workspaceId: string) => `${JSON.stringify([prefix, workspaceId]).slice(0, -1)},`;
 
   function operation<T>(execute: () => Promise<T>): Promise<T> {
     return vaultStoreOperation("vault.key_value", execute);
+  }
+
+  function put(workspaceId: string, key: string, encryptedValue: string, expected?: string | null) {
+    return operation(async () => {
+      const name = recordKey(workspaceId, key);
+      const write = async (view: VaultKeyValueStorage) => {
+        const existing = await view.get<StoredSecret>(name);
+        if (expected !== undefined && (existing ? existing.encryptedValue : null) !== expected) return false;
+        const now = new Date().toISOString();
+        await view.put(name, {
+          ...existing,
+          key,
+          encryptedValue,
+          createdAt: existing?.createdAt ?? now,
+          updatedAt: now,
+          lastUsedAt: existing?.lastUsedAt ?? null,
+          expiresAt: existing?.expiresAt ?? null,
+        } satisfies StoredSecret);
+        return true;
+      };
+      return expected !== undefined && storage.transaction ? storage.transaction(write) : write(storage);
+    });
   }
 
   return {
@@ -43,42 +67,17 @@ export function createKeyValueVaultStore(
         return entry?.encryptedValue ?? null;
       });
     },
-    set(workspaceId, key, encryptedValue) {
-      return operation(async () => {
-        const name = recordKey(workspaceId, key);
-        const existing = await storage.get<StoredSecret>(name);
-        const now = new Date().toISOString();
-        await storage.put(name, {
-          key,
-          encryptedValue,
-          createdAt: existing?.createdAt ?? now,
-          updatedAt: now,
-          lastUsedAt: existing?.lastUsedAt ?? null,
-          expiresAt: existing?.expiresAt ?? null,
-        } satisfies StoredSecret);
-      });
+    async set(workspaceId, key, encryptedValue) {
+      await put(workspaceId, key, encryptedValue);
     },
+    insertIfAbsent: storage.transaction || access === "serialized"
+      ? (workspaceId, key, encryptedValue) => put(workspaceId, key, encryptedValue, null)
+      : undefined,
     delete(workspaceId, key) {
       return operation(async () => { await storage.delete(recordKey(workspaceId, key)); });
     },
     compareAndSet(workspaceId, key, expected, value) {
-      return operation(async () => {
-        const name = recordKey(workspaceId, key);
-        const replace = async (view: VaultKeyValueStorage): Promise<boolean> => {
-          const existing = await view.get<StoredSecret>(name);
-          if (!existing || existing.encryptedValue !== expected) return false;
-          await view.put(name, {
-            ...existing,
-            key,
-            encryptedValue: value,
-            updatedAt: new Date().toISOString(),
-          } satisfies StoredSecret);
-          return true;
-        };
-        return typeof storage.transaction === "function"
-          ? storage.transaction(replace)
-          : replace(storage);
-      });
+      return put(workspaceId, key, value, expected);
     },
     listMetadata(workspaceId, options) {
       return operation(async () => {

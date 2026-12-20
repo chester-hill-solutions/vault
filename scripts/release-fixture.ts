@@ -38,6 +38,22 @@ const PINNED = {
   },
 } as const;
 
+// The build lock owns both the immutable source URL and archive integrity.
+// Consumers already vendor these packages, so publish exact versions in the pack.
+const lock = Bun.JSONC.parse(readFileSync(join(root, "bun.lock"), "utf8"));
+const foundations = ["encoding", "telemetry"].map(id => {
+  const name = `@chester-hill-solutions/${id}`;
+  const [spec, , integrity] = lock.packages[name];
+  const url = spec.slice(name.length + 1);
+  const tarball = new URL(url).pathname.split("/").at(-1)!;
+  const version = tarball.match(/-(\d+\.\d+\.\d+)\.tgz$/)?.[1];
+  if (!version || tarball !== `chester-hill-solutions-${id}-${version}.tgz` ||
+      !/^https:\/\/raw\.githubusercontent\.com\/chester-hill-solutions\/cf-opencode\/[0-9a-f]{40}\/tools\/vendor\//.test(url)) {
+    throw new Error(`Review the source pin for ${name}`);
+  }
+  return { name, version, tarball, url, integrity };
+});
+
 function run(command: string[], cwd: string, label: string): void {
   const result = spawnSync(command[0]!, command.slice(1), { cwd, stdio: "inherit" });
   if (result.error) throw result.error;
@@ -46,6 +62,10 @@ function run(command: string[], cwd: string, label: string): void {
 
 function sha256(path: string): string {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
+function sha512Base64(path: string): string {
+  return createHash("sha512").update(readFileSync(path)).digest("base64");
 }
 
 const manifests = new Map<string, Record<string, unknown>>();
@@ -91,7 +111,11 @@ for (const dir of packageDirs) {
   for (const [dependency, spec] of Object.entries(
     (source.dependencies ?? {}) as Record<string, string>,
   )) {
-    if (spec === "workspace:*") {
+    const foundation = foundations.find(item => item.name === dependency);
+    if (foundation) {
+      if (spec !== foundation.url) throw new Error(`Stale lock for ${dependency}`);
+      dependencies[dependency] = foundation.version;
+    } else if (spec === "workspace:*") {
       const resolved = versions.get(dependency);
       if (!resolved) throw new Error(`Unresolved workspace dependency ${dependency}`);
       dependencies[dependency] = resolved;
@@ -157,13 +181,26 @@ try {
   for (const artifact of artifacts.values()) {
     cpSync(artifact.path, join(artifactDir, artifact.tarball));
   }
+  for (const source of foundations) {
+    const path = join(artifactDir, source.tarball);
+    if (process.env.VENDORED) {
+      cpSync(join(process.env.VENDORED, source.tarball), path);
+    } else {
+      const response = await fetch(source.url, { redirect: "error" });
+      if (!response.ok) throw new Error(`Could not fetch ${source.name}: HTTP ${response.status}`);
+      writeFileSync(path, new Uint8Array(await response.arrayBuffer()));
+    }
+    if (`sha512-${sha512Base64(path)}` !== source.integrity) {
+      throw new Error(`Pinned archive integrity mismatch for ${source.name}`);
+    }
+  }
   const consumerDependencies: Record<string, string> = {
     // Vault's optional Postgres peer is needed only to import the full root
     // entry; the packed ./core entry stays driver-free.
     "drizzle-orm": "0.45.2",
   };
   const overrides: Record<string, string> = {};
-  for (const artifact of artifacts.values()) {
+  for (const artifact of [...artifacts.values(), ...foundations]) {
     const spec = `file:./artifacts/${artifact.tarball}`;
     consumerDependencies[artifact.name] = spec;
     overrides[artifact.name] = spec;
@@ -215,7 +252,8 @@ assert.equal(await writer.getSecret("tenant:agent", "connection.github"), "synth
 // Compatibility: read an old unbound v2 fixture, then reencrypt upgrades it.
 const derived = await vault.deriveWorkspaceKey(masterKey, "tenant:agent");
 const ref = await vault.keyFingerprint(masterKey);
-const legacy = (await vault.encrypt("legacy-v2-value", derived, ref)).replace(/^v3:/, "v2:");
+const legacy = await vault.encryptForWrite("legacy-v2-value", derived, ref, { mode: "reader-first", previous: null });
+assert.ok(legacy.startsWith("v2:"));
 await store.set("tenant:agent", "legacy", legacy);
 assert.equal(await writer.getSecret("tenant:agent", "legacy"), "legacy-v2-value");
 assert.equal(await writer.reencryptSecret("tenant:agent", "legacy"), true);
@@ -288,7 +326,11 @@ void store; void secretStore; void ledger; void fixture; void binding; void inta
 void provider; void field; void descriptor; void result; void broker;
 `,
   );
-  run(["bun", "install", "--ignore-scripts"], consumer, "clean consumer bun install");
+  run(
+    ["bun", "install", ...(process.env.VENDORED ? ["--offline"] : []), "--ignore-scripts"],
+    consumer,
+    "clean consumer bun install",
+  );
   const installedRoot = realpathSync(join(consumer, "node_modules", "@chester-hill-solutions"));
   if (installedRoot.startsWith(join(root, "packages"))) {
     throw new Error("Clean consumer resolved workspace links instead of packed files");
@@ -304,6 +346,14 @@ void provider; void field; void descriptor; void result; void broker;
       if (range.startsWith("workspace:")) {
         throw new Error(`Installed ${artifact.name} still references ${dependency} as workspace:`);
       }
+    }
+  }
+  for (const source of foundations) {
+    const installed = JSON.parse(
+      readFileSync(join(consumer, "node_modules", ...source.name.split("/"), "package.json"), "utf8"),
+    ) as { version?: string };
+    if (installed.version !== source.version) {
+      throw new Error(`Consumer installed ${source.name}@${installed.version}, expected ${source.version}`);
     }
   }
   run(["bun", "run", "smoke.ts"], consumer, "clean consumer smoke");

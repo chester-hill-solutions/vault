@@ -7,7 +7,7 @@
     },
     "packages/credential-broker": {
       "name": "@chester-hill-solutions/credential-broker",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "dependencies": {
         "@chester-hill-solutions/credential-catalog": "workspace:*",
         "@chester-hill-solutions/vault": "workspace:*",
@@ -19,7 +19,7 @@
     },
     "packages/credential-catalog": {
       "name": "@chester-hill-solutions/credential-catalog",
-      "version": "0.5.0",
+      "version": "0.5.1",
       "dependencies": {
         "@opentelemetry/api": "1.9.0",
       },
@@ -30,7 +30,7 @@
     },
     "packages/vault": {
       "name": "@chester-hill-solutions/vault",
-      "version": "0.10.0",
+      "version": "0.10.1",
       "dependencies": {
         "@chester-hill-solutions/encoding": "https://raw.githubusercontent.com/chester-hill-solutions/cf-opencode/75d2f81e8458db0871c42ee4554e26510b5d8294/tools/vendor/chester-hill-solutions-encoding-0.1.0.tgz",
         "@chester-hill-solutions/telemetry": "https://raw.githubusercontent.com/chester-hill-solutions/cf-opencode/75d2f81e8458db0871c42ee4554e26510b5d8294/tools/vendor/chester-hill-solutions-telemetry-0.1.0.tgz",

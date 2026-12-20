@@ -5,7 +5,8 @@ import {
   CIPHERTEXT_VERSION,
   decrypt,
   deriveWorkspaceKey,
-  encrypt,
+  encryptForWrite,
+  type VaultWriteMode,
   keyFingerprint,
   parseCiphertext,
   parseMasterKey,
@@ -43,6 +44,8 @@ export interface SecretMetadata {
 export interface VaultStore {
   get(workspaceId: string, key: string): Promise<string | null>;
   set(workspaceId: string, key: string, value: string): Promise<void>;
+  /** Conditional insert for reader-first mode. Never replace a concurrent v3 write. */
+  insertIfAbsent?(workspaceId: string, key: string, value: string): Promise<boolean>;
   delete(workspaceId: string, key: string): Promise<void>;
   listMetadata(
     workspaceId: string,
@@ -159,7 +162,12 @@ export class Vault implements SecretStore, SecretLister {
   constructor(
     private readonly store: VaultStore,
     masterKey: string | VaultKeyring,
+    private readonly writeMode: VaultWriteMode = "v3",
   ) {
+    if (writeMode !== "v3" && writeMode !== "reader-first") throw new TypeError("Invalid Vault write mode");
+    if (writeMode === "reader-first" && (!store.insertIfAbsent || !store.compareAndSet)) {
+      throw new VaultError("Reader-first mode requires atomic conditional writes.", "VAULT_CONFLICT");
+    }
     this.keyring = normalizeKeyring(masterKey);
   }
 
@@ -182,13 +190,19 @@ export class Vault implements SecretStore, SecretLister {
   async setSecret(workspaceId: string, key: string, value: string): Promise<void> {
     const activeKeyId = this.keyring.activeKeyId;
     const activeRef = await this.refFor(activeKeyId);
-    const encrypted = await encrypt(
+    const previous = this.writeMode === "reader-first" ? await this.store.get(workspaceId, key) : null;
+    const encrypted = await encryptForWrite(
       value,
       await this.workspaceKey(workspaceId, activeRef),
       activeRef,
+      { mode: this.writeMode, previous },
       secretAssociatedData(workspaceId, key),
     );
-    await this.store.set(workspaceId, key, encrypted);
+    if (this.writeMode === "v3") return this.store.set(workspaceId, key, encrypted);
+    const written = previous === null
+      ? await this.store.insertIfAbsent?.(workspaceId, key, encrypted)
+      : await this.store.compareAndSet?.(workspaceId, key, previous, encrypted);
+    if (!written) throw new VaultError("Reader-first write requires an unchanged row and conditional storage.", "VAULT_CONFLICT");
   }
 
   async deleteSecret(workspaceId: string, key: string): Promise<void> {
@@ -209,7 +223,7 @@ export class Vault implements SecretStore, SecretLister {
    * Re-encrypts one secret under the active master key.
    *
    * Returns false when the secret is missing or already current under the
-   * active key. Legacy v2 records are upgraded to the bound v3 format even
+   * active key. Outside reader-first mode, v2 upgrades to bound v3 even
    * when they already name the active key. When the store supports
    * compare-and-set, a concurrent write wins and rotation retries against the
    * new value instead of overwriting it.
@@ -221,19 +235,21 @@ export class Vault implements SecretStore, SecretLister {
       const stored = await this.store.get(workspaceId, key);
       if (!stored) return false;
       const { keyRef, version } = parseCiphertext(stored);
-      if (keyRef === activeRef && version === CIPHERTEXT_VERSION) return false;
+      if (keyRef === activeRef && (this.writeMode === "reader-first" || version === CIPHERTEXT_VERSION)) return false;
       const plaintext = await decrypt(
         stored,
         await this.workspaceKey(workspaceId, keyRef),
         secretAssociatedData(workspaceId, key),
       );
-      const next = await encrypt(
+      const next = await encryptForWrite(
         plaintext,
         await this.workspaceKey(workspaceId, activeRef),
         activeRef,
+        { mode: this.writeMode, previous: stored },
         secretAssociatedData(workspaceId, key),
       );
       if (!this.store.compareAndSet) {
+        if (this.writeMode === "reader-first") throw new VaultError("Conditional storage required.", "VAULT_CONFLICT");
         await this.store.set(workspaceId, key, next);
         return true;
       }
@@ -351,23 +367,32 @@ export function createInMemoryVaultStore(): VaultStore {
     return (work ??= Promise.resolve().then(() => run()));
   }
 
+  function put(workspaceId: string, key: string, value: string) {
+    if (!store.has(workspaceId)) store.set(workspaceId, new Map());
+    const secrets = store.get(workspaceId)!;
+    const existing = secrets.get(key);
+    const now = new Date().toISOString();
+    secrets.set(key, {
+      value,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      lastUsedAt: existing?.lastUsedAt ?? null,
+      expiresAt: existing?.expiresAt ?? null,
+    });
+  }
+
   return {
     get(workspaceId, key) {
       return operation(async () => store.get(workspaceId)?.get(key)?.value ?? null);
     },
     set(workspaceId, key, value) {
+      return operation(async () => put(workspaceId, key, value));
+    },
+    insertIfAbsent(workspaceId, key, value) {
       return operation(async () => {
-        if (!store.has(workspaceId)) store.set(workspaceId, new Map());
-        const secrets = store.get(workspaceId)!;
-        const existing = secrets.get(key);
-        const now = new Date().toISOString();
-        secrets.set(key, {
-          value,
-          createdAt: existing?.createdAt ?? now,
-          updatedAt: now,
-          lastUsedAt: existing?.lastUsedAt ?? null,
-          expiresAt: existing?.expiresAt ?? null,
-        });
+        if (store.get(workspaceId)?.has(key)) return false;
+        put(workspaceId, key, value);
+        return true;
       });
     },
     delete(workspaceId, key) {
