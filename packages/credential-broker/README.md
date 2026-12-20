@@ -34,7 +34,6 @@ bun run --cwd packages/credential-broker test
 bun run --cwd packages/credential-broker build
 ```
 
-Hosted bindings (H1) are not assumed here: identity/session source, owner
-approval UI, transactional host storage and durable receipts must be mapped
-against the consumer before hosted sign-off. This package is private and is
-packed only as a uniquely versioned local artifact for integration evidence.
+Verify agent, session and owner identity at the host. Use the transactional
+ledger for approval and admission. The generic HTTP broker remains a trusted
+host interface, not an agent permission grant.

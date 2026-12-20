@@ -47,7 +47,9 @@ export interface DelegationBinding {
   readonly credentialExpiresAt?: number | null;
 }
 
+const delegationRequestStateList = ["pending", "approved", "denied", "cancelled", "expired"] as const;
 export type DelegationRequestState = "pending" | "approved" | "denied" | "cancelled" | "expired";
+export { delegationRequestStateList as DelegationRequestState };
 
 export interface DelegationRequest {
   readonly id: string;
@@ -61,7 +63,9 @@ export interface DelegationRequest {
   readonly leaseId?: string;
 }
 
+const delegationLeaseStateList = ["active", "consumed", "revoked", "expired"] as const;
 export type DelegationLeaseState = "active" | "consumed" | "revoked" | "expired";
+export { delegationLeaseStateList as DelegationLeaseState };
 
 export interface DelegationLease {
   readonly id: string;
@@ -75,7 +79,9 @@ export interface DelegationLease {
   readonly revokedAt?: number;
 }
 
+const delegationAttemptStateList = ["admitted", "succeeded", "refused", "uncertain"] as const;
 export type DelegationAttemptState = "admitted" | "succeeded" | "refused" | "uncertain";
+export { delegationAttemptStateList as DelegationAttemptState };
 
 export interface DelegationAttempt {
   readonly id: string;
@@ -125,6 +131,40 @@ const IDENTIFIER_FIELDS = [
   "resource",
   "approverId",
 ] as const;
+
+const DELEGATION_TRANSITIONS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  pending: Object.freeze(["approved", "denied", "cancelled", "expired"]),
+  approved: Object.freeze([]),
+  denied: Object.freeze([]),
+  cancelled: Object.freeze([]),
+  expired: Object.freeze([]),
+  active: Object.freeze(["consumed", "revoked", "expired"]),
+  consumed: Object.freeze([]),
+  revoked: Object.freeze([]),
+  admitted: Object.freeze(["succeeded", "refused", "uncertain"]),
+  succeeded: Object.freeze([]),
+  refused: Object.freeze([]),
+  uncertain: Object.freeze([]),
+});
+
+/** Legal next states for any delegation request, lease or attempt state. */
+export function nextDelegationState(state: string): readonly string[] {
+  return Object.hasOwn(DELEGATION_TRANSITIONS, state) ? DELEGATION_TRANSITIONS[state]! : [];
+}
+
+/** Whether a delegation state transition is part of the declared machine. */
+export function allowsDelegationTransition(from: string, to: string): boolean {
+  return nextDelegationState(from).includes(to);
+}
+
+function refuseDelegationTransition(from: string, to: string): never {
+  throw new Error(`Invalid delegation transition: ${from} -> ${to}`);
+}
+
+/** Guard for the declared delegation state machine. */
+export function guardDelegationTransition(from: string, to: string): void {
+  if (!allowsDelegationTransition(from, to)) refuseDelegationTransition(from, to);
+}
 
 const SAFE_REASON = /^[a-z][a-z0-9_.-]{0,31}$/;
 
@@ -266,7 +306,7 @@ export function approveDelegation(input: {
   const now = integer(input.now, "now");
   const approverId = identifier(input.approverId, "approverId");
   const leaseId = identifier(input.leaseId, "leaseId");
-  if (request.state !== "pending") return { ok: false, reason: "not_pending" };
+  if (!allowsDelegationTransition(request.state, "approved")) return { ok: false, reason: "not_pending" };
   if (now >= request.expiresAt) return { ok: false, reason: "expired" };
   if (approverId !== request.binding.approverId) return { ok: false, reason: "wrong_approver" };
   const mismatch = checkDelegationCurrent(request.binding, current, now);
@@ -308,7 +348,7 @@ export function denyDelegation(input: {
   const { request } = input;
   const now = integer(input.now, "now");
   const approverId = identifier(input.approverId, "approverId");
-  if (request.state !== "pending") return { ok: false, reason: "not_pending" };
+  if (!allowsDelegationTransition(request.state, "denied")) return { ok: false, reason: "not_pending" };
   if (now >= request.expiresAt) return { ok: false, reason: "expired" };
   if (approverId !== request.binding.approverId) return { ok: false, reason: "wrong_approver" };
   return {
@@ -330,7 +370,7 @@ export function cancelDelegation(input: {
 }): DelegationResult<{ request: DelegationRequest }> {
   const { request } = input;
   const now = integer(input.now, "now");
-  if (request.state !== "pending") return { ok: false, reason: "not_pending" };
+  if (!allowsDelegationTransition(request.state, "cancelled")) return { ok: false, reason: "not_pending" };
   if (now >= request.expiresAt) return { ok: false, reason: "expired" };
   return {
     ok: true,
@@ -347,12 +387,13 @@ export function releaseDelegationLease(input: {
   now: number;
 }): DelegationResult<{ lease: DelegationLease }> {
   const { lease } = input;
-  const now = integer(input.now, "now");
-  const state = effectiveLeaseState(lease, now);
-  if (state === "active") {
+  if (!Number.isSafeInteger(input.now)) throw new TypeError("Invalid delegation now.");
+  const now = input.now;
+  const effective = effectiveLeaseState(lease, now);
+  if (allowsDelegationTransition(effective, "revoked")) {
     return { ok: true, value: { lease: Object.freeze({ ...lease, state: "revoked" as const, revokedAt: now }) } };
   }
-  if (state === "revoked" || state === "expired") return { ok: true, value: { lease } };
+  if (effective === "revoked" || effective === "expired") return { ok: true, value: { lease } };
   return { ok: false, reason: "consumed" };
 }
 
@@ -365,16 +406,17 @@ export function admitDelegationLease(input: {
   current: DelegationCurrent;
 }): DelegationResult<{ lease: DelegationLease; attempt: DelegationAttempt }> {
   const { request, lease, current } = input;
-  const now = integer(input.now, "now");
+  if (!Number.isSafeInteger(input.now)) throw new TypeError("Invalid delegation now.");
+  const now = input.now;
   const attemptId = identifier(input.attemptId, "attemptId");
   const operationId = identifier(input.operationId, "operationId");
   if (request.state !== "approved" || request.leaseId !== lease.id || lease.requestId !== request.id ||
     !sameDelegationBinding(request.binding, lease.binding)) {
     return { ok: false, reason: request.state === "pending" ? "not_approved" : "lease_inactive" };
   }
-  const state = effectiveLeaseState(lease, now);
-  if (state !== "active") {
-    return { ok: false, reason: state === "consumed" ? "consumed" : state === "revoked" ? "revoked" : "expired" };
+  const effective = effectiveLeaseState(lease, now);
+  if (!allowsDelegationTransition(effective, "consumed")) {
+    return { ok: false, reason: effective === "consumed" ? "consumed" : effective === "revoked" ? "revoked" : "expired" };
   }
   if (lease.remainingUses <= 0) return { ok: false, reason: "consumed" };
   const mismatch = checkDelegationCurrent(lease.binding, current, now);
@@ -409,7 +451,7 @@ export function finishDelegationAttempt(input: {
   const { attempt } = input;
   const at = integer(input.at, "at");
   if (attempt.state !== "admitted") return { ok: false, reason: "already_finished" };
-  if (input.state !== "succeeded" && input.state !== "refused" && input.state !== "uncertain") {
+  if (!allowsDelegationTransition(attempt.state, input.state)) {
     throw new TypeError("Invalid delegation attempt state.");
   }
   if (input.reason !== undefined && (typeof input.reason !== "string" || !SAFE_REASON.test(input.reason))) {

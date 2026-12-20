@@ -1,6 +1,19 @@
-# Reader-first release after b76be47
+# Durable delegation with reader-first compatibility
 
-Run `bun install --frozen-lockfile --ignore-scripts`, `bun run typecheck`,
+Package sources and tests match [CHS 8340b99](https://github.com/chester-hill-solutions/chester-hill-solutions/commit/8340b995ca09e66c46163903b6677f4b22c4a626).
+The public fixture uses vendored foundation dependencies and an independent
+PGlite test helper. Public archive versions: Vault 0.11.0, catalog 0.5.2 and
+broker 0.1.2. Both clean consumer fixture runs produced identical hashes.
+The type checks and 288 tests passed. Run `bun run verify` to check all
+three [consumer archives](https://github.com/chester-hill-solutions/cf-opencode/tree/19c771df42931d98123c3f1208cce9ac9448c690/tools/vendor)
+against their SHA-256 pins and compare every emitted file.
+
+This verifies package behavior, not a hosted approval flow or live rollout.
+Keep reader-first mode enabled during mixed-reader deployments.
+
+## Previous reader-first release after b76be47
+
+At revision `36b35034`, run `bun install --frozen-lockfile --ignore-scripts`, `bun run typecheck`,
 `bun run test` and `bun run verify`. The latter checks both consumer archives
 at Aboiteau `295424a95529676e3f0b54922541d5687dea7331` against the hashes
 in `verify.sh` and the local build. With Bun 1.4.4 and cached public packages,

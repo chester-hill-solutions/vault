@@ -11,6 +11,9 @@ import {
   resolveCredentialReference,
   type ResolvedCredentialReference,
 } from "./references.js";
+import { createTelemetry } from "@chester-hill-solutions/telemetry";
+
+const telemetry = createTelemetry("@chester-hill-solutions/credential-broker");
 
 export const GITHUB_INSPECT_OPERATION = PILOT_OPERATION;
 
@@ -173,10 +176,12 @@ export function createGitHubInspectExecutor(
   if (typeof handler !== "function") throw new TypeError("Inspect handler must be a function.");
   const snapshot = Object.freeze({ ...context });
   return async (secret: string) => {
-    if (typeof secret !== "string" || secret.length === 0) {
-      return Object.freeze({ accessible: false, reason: "bad_response" });
-    }
-    const outcome = await handler({ ...snapshot, secret });
-    return projectInspectOutcome(outcome);
+    return telemetry.withSpan("credential_broker.github_inspect", async () => {
+      if (typeof secret !== "string" || secret.length === 0) {
+        return Object.freeze({ accessible: false, reason: "bad_response" });
+      }
+      const outcome = await handler({ ...snapshot, secret });
+      return projectInspectOutcome(outcome);
+    }, (result) => !result.accessible);
   };
 }

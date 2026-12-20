@@ -113,6 +113,7 @@ export type {
   AdmitDelegationInput,
   AdmissionOutcome,
   DecideDelegationInput,
+  DelegationCurrentCheck,
   DelegationLedger,
   DelegationSnapshot,
   DelegationStatus,
@@ -123,3 +124,9 @@ export type {
   IssueDelegationInput,
   MemoryDelegationStore,
 } from "./delegation-store.js";
+export { createKeyValueDelegationStore } from "./delegation-key-value-store.js";
+export type {
+  DelegationCurrentReader,
+  DelegationKeyValueStorage,
+  DelegationKeyValueStoreOptions,
+} from "./delegation-key-value-store.js";

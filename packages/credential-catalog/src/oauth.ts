@@ -1,5 +1,7 @@
+import { createTelemetry } from "@chester-hill-solutions/telemetry";
 import type { ProviderCredentialDescriptor, VerifyResult } from "./types.js";
 
+const telemetry = createTelemetry("@chester-hill-solutions/credential-catalog");
 const DEFAULT_TIMEOUT_MS = 5_000;
 const MIN_TIMEOUT_MS = 1_000;
 const MAX_TIMEOUT_MS = 10_000;
@@ -91,14 +93,17 @@ async function readBoundedText(response: Response, limit: number): Promise<strin
   return new TextDecoder().decode(joined);
 }
 
-/**
- * Exchanges a stored OAuth2 refresh token for an access token.
- *
- * The token monetary value never appears in the result beyond the caller's own
- * process, and the endpoint is fixed per provider id. A hanging endpoint is
- * bounded by the same deadline as the call, so callers cannot wait forever.
- */
-export async function requestOAuth2AccessToken(
+/** Exchange only at the catalog's fixed token endpoint. */
+export function requestOAuth2AccessToken(
+  descriptor: ProviderCredentialDescriptor,
+  values: Record<string, string>,
+  options: OAuth2TokenOptions = {},
+): Promise<OAuth2TokenResult> {
+  return telemetry.withSpan("credential.oauth.exchange", () =>
+    exchangeToken(descriptor, values, options), result => !result.ok);
+}
+
+async function exchangeToken(
   descriptor: ProviderCredentialDescriptor,
   values: Record<string, string>,
   options: OAuth2TokenOptions = {},

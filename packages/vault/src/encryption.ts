@@ -1,9 +1,11 @@
 import { fromBase64 as decodeBase64, toBase64 } from "@chester-hill-solutions/encoding";
 
+import { createTelemetry } from "@chester-hill-solutions/telemetry";
 import { VaultFormatError, VaultKeyError } from "./errors.js";
 
 export { VaultKeyError } from "./errors.js";
 
+const telemetry = createTelemetry("@chester-hill-solutions/vault");
 const ALGORITHM = "AES-GCM";
 const KEY_LENGTH = 256;
 const IV_LENGTH = 12;
@@ -182,30 +184,32 @@ export async function encryptForWrite(
   { mode, previous }: { mode: VaultWriteMode; previous: string | null },
   associatedData?: string,
 ): Promise<string> {
-  if (mode !== "v3" && mode !== "reader-first") throw new TypeError("Invalid Vault write mode");
-  const legacy = mode === "reader-first" && (previous === null || parseCiphertext(previous).version === "v2");
-  if (legacy) associatedData = undefined;
-  if (!KEY_REF_PATTERN.test(keyRef)) {
-    throw new VaultKeyError(
-      `Key reference "${keyRef}" is not allowed; use letters, digits, dot, underscore or dash.`,
+  return telemetry.withSpan("vault.encrypt", async () => {
+    if (mode !== "v3" && mode !== "reader-first") throw new TypeError("Invalid Vault write mode");
+    const legacy = mode === "reader-first" && (previous === null || parseCiphertext(previous).version === "v2");
+    if (legacy) associatedData = undefined;
+    if (!KEY_REF_PATTERN.test(keyRef)) {
+      throw new VaultKeyError(
+        `Key reference "${keyRef}" is not allowed; use letters, digits, dot, underscore or dash.`,
+      );
+    }
+    const iv = crypto.getRandomValues(new Uint8Array(IV_LENGTH));
+    const encrypted = await crypto.subtle.encrypt(
+      {
+        name: ALGORITHM,
+        iv,
+        ...(associatedData === undefined
+          ? {}
+          : { additionalData: new TextEncoder().encode(associatedData) }),
+      },
+      key,
+      new TextEncoder().encode(plaintext),
     );
-  }
-  const iv = crypto.getRandomValues(new Uint8Array(IV_LENGTH));
-  const encrypted = await crypto.subtle.encrypt(
-    {
-      name: ALGORITHM,
-      iv,
-      ...(associatedData === undefined
-        ? {}
-        : { additionalData: new TextEncoder().encode(associatedData) }),
-    },
-    key,
-    new TextEncoder().encode(plaintext),
-  );
-  const combined = new Uint8Array(iv.length + encrypted.byteLength);
-  combined.set(iv);
-  combined.set(new Uint8Array(encrypted), iv.length);
-  return `${legacy ? "v2" : CIPHERTEXT_VERSION}:${keyRef}:${toBase64(combined)}`;
+    const combined = new Uint8Array(iv.length + encrypted.byteLength);
+    combined.set(iv);
+    combined.set(new Uint8Array(encrypted), iv.length);
+    return `${legacy ? "v2" : CIPHERTEXT_VERSION}:${keyRef}:${toBase64(combined)}`;
+  });
 }
 
 /**
@@ -221,27 +225,29 @@ export async function decrypt(
   key: CryptoKey,
   associatedData?: string,
 ): Promise<string> {
-  const { version, payload } = parseCiphertext(ciphertext);
-  const binding = version === "v2" ? undefined : associatedData;
-  const combined = fromBase64(payload);
-  const iv = combined.subarray(0, IV_LENGTH);
-  const data = combined.subarray(IV_LENGTH);
-  try {
-    const decrypted = await crypto.subtle.decrypt(
-      {
-        name: ALGORITHM,
-        iv,
-        ...(binding === undefined
-          ? {}
-          : { additionalData: new TextEncoder().encode(binding) }),
-      },
-      key,
-      data,
-    );
-    return new TextDecoder().decode(decrypted);
-  } catch {
-    throw new VaultKeyError(
-      "Failed to decrypt secret: the master key for this workspace is wrong, or the stored value was altered.",
-    );
-  }
+  return telemetry.withSpan("vault.decrypt", async () => {
+    const { version, payload } = parseCiphertext(ciphertext);
+    const binding = version === "v2" ? undefined : associatedData;
+    const combined = fromBase64(payload);
+    const iv = combined.subarray(0, IV_LENGTH);
+    const data = combined.subarray(IV_LENGTH);
+    try {
+      const decrypted = await crypto.subtle.decrypt(
+        {
+          name: ALGORITHM,
+          iv,
+          ...(binding === undefined
+            ? {}
+            : { additionalData: new TextEncoder().encode(binding) }),
+        },
+        key,
+        data,
+      );
+      return new TextDecoder().decode(decrypted);
+    } catch {
+      throw new VaultKeyError(
+        "Failed to decrypt secret: the master key for this workspace is wrong, or the stored value was altered.",
+      );
+    }
+  });
 }

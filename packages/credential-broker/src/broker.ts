@@ -22,6 +22,9 @@ import {
   type ProviderCredentialDescriptor,
 } from "@chester-hill-solutions/credential-catalog";
 import { createSecretConcealer } from "@chester-hill-solutions/vault/core";
+import { createTelemetry } from "@chester-hill-solutions/telemetry";
+
+const telemetry = createTelemetry("@chester-hill-solutions/credential-broker");
 
 const REQUEST_LIMIT = 256 * 1024;
 const RESPONSE_LIMIT = 64 * 1024;
@@ -500,7 +503,10 @@ async function performCredentialUse(
 }
 
 export async function useCredential(value: unknown, deps: CredentialBrokerDeps): Promise<CredentialUseResult> {
-  return useCredentialWith(value, deps, tokenCacheFor(deps));
+  return telemetry.withSpan(
+    "credential_broker.use",
+    () => useCredentialWith(value, deps, tokenCacheFor(deps)),
+  );
 }
 
 async function responseWith(
@@ -523,7 +529,11 @@ export async function credentialUseResponse(
   value: unknown,
   deps: CredentialBrokerDeps,
 ): Promise<Response> {
-  return responseWith(value, deps, tokenCacheFor(deps));
+  return telemetry.withSpan(
+    "credential_broker.response",
+    () => responseWith(value, deps, tokenCacheFor(deps)),
+    (response) => response.status >= 400,
+  );
 }
 
 /**
